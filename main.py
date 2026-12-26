@@ -1,4 +1,4 @@
-"""MAA 自主操控插件（v5.3.2 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
+"""MAA 自主操控插件（v5.3.3 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
 
 核心架构：
   1. 对主 Agent（小赤羽）暴露极简高层委派工具 `maa_agent(goal)`（加 `maa_status` / `maa_stop` / `maa_screenshot`）。
@@ -45,6 +45,8 @@ MAA_SUBAGENT_SYSTEM_PROMPT = f"""你是专精《明日方舟》与 MAA-Meow CLI 
    - 你运行在后台独立协程里，支持 `wait=true` 阻塞等待任务跑完再走下一步。
    - 如果需要前置条件（例如抄作业前发现干员箱未同步），**直接执行 `meow("run scan --operbox", wait=true)` 跑完，再紧接着调 `copilot_match` 筛作业、再紧接着 `meow("copilot auto ...", wait=true)` 开打**，绝不要在干员识别完就停手让用户催！
    - 不确定某个任务有什么参数字段时，自己先调 `meow("caps")` 或 `meow("caps Fight")` 查——上游 MAA-Meow 更新加的任何新任务/新字段你都能动态发现。
+   - 需要先判断剿灭代理卡和开放活动时，先跑 `run daily --no-fight`，再核实目标关卡。指定刷图优先使用 `run fight --stage 关卡代码 --times 次数`。空关卡代表当前/上次，绝不能用它代替指定关卡；开打前确认没有误选剿灭。
+   - `run --tasks-json` 的任务参数放在 `params` 里，Fight 使用 stage1、hasTimesLimited、maxTimes；`raw Fight` 直接使用核心的 stage、times、medicine、stone。参数错误时先纠正参数，禁止去掉关卡限制重试。
 2. **抄作业必须优先走“MaaCore 原生导航模板”（息屏黑屏 100% 可用！）**：
    - 永远优先先用 `copilot_match(stage=..., raid=...)` 拉取并结合干员箱打分选出 Top 候选作业（它会返回每份作业的 `code`、`savedPath`、`missingOpers`、`underleveled`、`needSupport`、`difficultyMatch`）。
    - **当目标关卡是活动关 / 复刻关 / EX 关时，先调 `meow("resource hot-update")` 获取最新当期活动名（如 `未许之地`），然后直接用 MaaCore 原生导航模板进关**：
@@ -404,8 +406,17 @@ def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[st
         lines.append(f"虚拟屏：displayId={vd} ({d.get('backgroundDisplayPackage') or ''})")
     logs = d.get("recentLogs") or []
     if logs:
-        tail = "\n".join(f"  [{x.get('time', '')}] {x.get('content', '')}" for x in logs[-4:])
-        lines.append(f"最近日志：\n{tail}")
+        tail = []
+        for entry in logs[-4:]:
+            stamp = entry.get("timestampMillis")
+            when = entry.get("time", "")
+            if isinstance(stamp, (int, float)) and stamp > 0:
+                try:
+                    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp / 1000))
+                except (OSError, ValueError, OverflowError):
+                    pass
+            tail.append(f"  [{when}] {entry.get('content', '')}")
+        lines.append("最近日志（理智为记录当时的数值，过期的回满时间不可用于续约）：\n" + "\n".join(tail))
     return "\n".join(lines)
 
 
@@ -414,7 +425,7 @@ def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[st
     "astrbot_plugin_maa_llm",
     "MAA 自主操控代理",
     "CLI 驱动的自主 MAA 子代理：全程后台静默闭环执行，结束后统一交由主 LLM 精简总结必要信息，插件绝不直发聊天文本",
-    "5.3.2",
+    "5.3.3",
     "agent",
 )
 class MaaLlm(Star):
@@ -1096,6 +1107,23 @@ class MaaLlm(Star):
             p.add_argument("--force", action="store_true", default=True)
             ns = p.parse_args(rest)
             parsed_params = json.loads(ns.params_json) if ns.params_json else {}
+            if ns.task_type.lower() == "fight" and (
+                not isinstance(parsed_params, dict)
+                or {
+                    "stage1",
+                    "hasTimesLimited",
+                    "maxTimes",
+                    "useMedicine",
+                    "useStone",
+                    "useExpiringMedicine",
+                    "config",
+                    "params",
+                }.intersection(parsed_params)
+            ):
+                return {
+                    "ok": False,
+                    "error": "未开战。raw Fight 使用 stage、times、medicine、stone；使用 stage1 等界面字段请改用 run --tasks-json 的 params。",
+                }
             since_id = await self._last_log_id()
             start_res = await self.gw.post(
                 "/api/v1/raw",
@@ -1107,8 +1135,11 @@ class MaaLlm(Star):
             return {"start": start_res, **wait_res}
 
         if cmd == "run":
+            try:
+                payload = self._parse_run_subcommand(rest)
+            except ValueError as exc:
+                return {"ok": False, "error": f"未启动任务：{exc}"}
             since_id = await self._last_log_id()
-            payload = self._parse_run_subcommand(rest)
             start_res = await self.gw.post("/api/v1/run", payload)
             if not start_res.get("ok") or not should_wait:
                 return start_res
@@ -1204,7 +1235,52 @@ class MaaLlm(Star):
         body: dict[str, Any] = {"clientType": ns.client, "force": ns.force, "label": "agent-run"}
         if ns.tasks_json:
             parsed = json.loads(ns.tasks_json)
-            body["tasks"] = [parsed] if isinstance(parsed, dict) else parsed
+            tasks = [parsed] if isinstance(parsed, dict) else parsed
+            if not isinstance(tasks, list) or not tasks:
+                raise ValueError("--tasks-json 需要非空任务对象或数组。")
+            for task in tasks:
+                if (
+                    not isinstance(task, dict)
+                    or not isinstance(task.get("type"), str)
+                    or not task["type"].strip()
+                ):
+                    raise ValueError("任务需要 type 字段。")
+                # The phone's ad-hoc endpoint silently ignores profile-style config.
+                # Never let a discarded stage fall back to the last battle.
+                from_profile = "config" in task
+                if from_profile:
+                    if "params" in task:
+                        raise ValueError("同一任务不能混用 config 和 params，请只保留 params。")
+                    task["params"] = task.pop("config")
+                params = task.get("params", {})
+                if not isinstance(params, dict):
+                    raise ValueError("任务 params 必须是 JSON 对象。")
+                if from_profile and any(
+                    params.get(flag)
+                    for flag in (
+                        "useMedicine",
+                        "useStone",
+                        "useExpiringMedicine",
+                        "useExpireMedicineForActivityV2",
+                    )
+                ):
+                    raise ValueError(
+                        "不能自动启用配置中的药或源石。确认有用户明确授权后才可在 params 中指定消耗。"
+                    )
+                if task["type"].strip().lower() == "fight":
+                    if {"stage", "times", "medicine", "stone", "params", "config"}.intersection(params):
+                        raise ValueError(
+                            "Fight 的 params 请用 stage1、hasTimesLimited、maxTimes、useMedicine 和 useStone。"
+                        )
+                    if {"stage", "stage1", "times", "maxTimes", "hasTimesLimited"}.intersection(task):
+                        raise ValueError("Fight 关卡和次数必须写在 params 内，不能放在任务顶层。")
+                    if "maxTimes" in params and params.get("hasTimesLimited") is not True:
+                        raise ValueError("指定 maxTimes 时请同时设置 hasTimesLimited=true，防止次数限制失效。")
+                    if params.get("hasTimesLimited") and (
+                        type(params.get("maxTimes")) is not int or params["maxTimes"] < 1
+                    ):
+                        raise ValueError("限制次数时请指定正整数 maxTimes。")
+            body["tasks"] = tasks
         elif ns.profile:
             body["profile"] = ns.profile
         return body
@@ -1425,7 +1501,7 @@ class MaaLlm(Star):
                 description=(
                     "执行 MAA-Meow CLI 命令。支持子命令："
                     "doctor / status / caps [Type] / "
-                    "run daily|fight|scan|--profile|--tasks-json / "
+                    "run daily|fight|scan|--profile|--tasks-json（任务结构为 type + params） / "
                     "raw <MaaTaskType> '<json>' / "
                     "copilot search|inspect|auto <code_or_path> [--raid] [--times N] [--support] [--ignore-requirements] [--use-sanity-potion] [--nav-task T] [--nav-activity 活动名] [--nav-zone EX页签名] [--stage-code 关代号] / "
                     "data operbox [--rarity N] [--query 干员名] / data depot [--top N] / "
@@ -1576,6 +1652,7 @@ class MaaLlm(Star):
 
             # 统一交由主会话 LLM 精简总结回复，插件自身绝不直发任何文本或截图到聊天
             is_err = any(k in final_text for k in ("失败", "未能", "阻塞", "理智不足", "未解锁", "出错"))
+            self._agent_status = "本轮执行已结束，正在汇总结果"
             await self._handoff_to_main_llm(
                 event,
                 task_name=goal,

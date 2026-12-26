@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 import types
 import unittest
@@ -218,6 +219,69 @@ class FakeGateway:
 
 
 class MaaPluginV5Tests(unittest.TestCase):
+    def test_run_preserves_requested_stage_and_limits_from_profile_syntax(self):
+        with patch.object(plugin_mod, "MeowGatewayClient", return_value=FakeGateway()):
+            plugin = plugin_mod.MaaLlm(context=object())
+        fight = {
+            "stage1": "UR-7",
+            "useMedicine": False,
+            "useStone": False,
+            "useExpiringMedicine": False,
+            "series": 0,
+            "hasTimesLimited": True,
+            "maxTimes": 6,
+        }
+        tasks = [{"type": "WakeUp", "config": {"startGameEnabled": False}}, {"type": "Fight", "config": fight}]
+        command = f"run --tasks-json '{json.dumps(tasks)}'"
+        result = asyncio.run(plugin._exec_meow_cli(command))
+        self.assertTrue(result["ok"])
+        method, path, body = plugin.gw.calls[-1]
+        self.assertEqual((method, path), ("POST", "/api/v1/run"))
+        self.assertEqual(body["tasks"][0]["params"], {"startGameEnabled": False})
+        self.assertEqual(body["tasks"][1], {"type": "Fight", "params": fight})
+        canonical = plugin._parse_run_subcommand(["--tasks-json", json.dumps(body["tasks"])])
+        self.assertEqual(canonical, body)
+
+    def test_ambiguous_or_ignored_fight_fields_never_start_a_battle(self):
+        with patch.object(plugin_mod, "MeowGatewayClient", return_value=FakeGateway()):
+            plugin = plugin_mod.MaaLlm(context=object())
+        for fields in (
+            {"config": {"stage1": "UR-7"}, "params": {"stage1": "Annihilation"}},
+            {"stage1": "UR-7"},
+            {"params": {"stage": "UR-7", "times": 2}},
+            {"params": {"maxTimes": 2}},
+            {"params": {"hasTimesLimited": True, "maxTimes": 0}},
+            {"params": {"hasTimesLimited": True}},
+            {"config": None},
+            {"config": {"useStone": True}},
+            {"config": {"useMedicine": True}},
+            {"config": {"useExpiringMedicine": True}},
+        ):
+            task = {"type": "Fight", **fields}
+            with self.subTest(task=task):
+                answer = asyncio.run(plugin._exec_meow_cli(f"run --tasks-json '{json.dumps(task)}'"))
+                self.assertFalse(answer["ok"])
+        raw = "raw Fight '" + json.dumps({"stage1": "", "series": 0, "maxTimes": 1}) + "'"
+        self.assertFalse(asyncio.run(plugin._exec_meow_cli(raw))["ok"])
+        self.assertFalse(plugin.gw.calls)
+        valid = {"stage": "1-7", "times": 1, "stone": 0, "medicine": 0}
+        self.assertTrue(asyncio.run(plugin._exec_meow_cli(f"raw Fight '{json.dumps(valid)}'"))["ok"])
+        self.assertEqual(plugin.gw.calls[-1][2]["params"], valid)
+
+    def test_history_displays_the_date_and_marks_old_sanity_as_historical(self):
+        text = plugin_mod._fmt_status(
+            {
+                "ok": True,
+                "state": "IDLE",
+                "recentLogs": [
+                    {"timestampMillis": 1798195747776, "time": "18:49:07", "content": "理智: 15/210"}
+                ],
+            }
+        )
+        self.assertIn("2026-12-", text)
+        self.assertIn("记录当时", text)
+        self.assertIn("15/210", text)
+
     def test_parse_meow_command(self) -> None:
         toks, wait = plugin_mod.parse_meow_command("meow copilot auto prts://112620 --raid --wait")
         self.assertEqual(toks, ["copilot", "auto", "prts://112620", "--raid"])
@@ -361,7 +425,6 @@ class MaaPluginV5Tests(unittest.TestCase):
             self.assertNotIn("notify_user", names)
             nt_tool = next(t for t in ts.tools if t.name == "nav_template")
             nt_out = await nt_tool.handler(None, action="merge", tasks_json='{"CliNav@Test":{"algorithm":"JustReturn","next":["Stop"]}}')
-            import json
             self.assertTrue(json.loads(nt_out)["ok"])
             r_nav = await plugin._exec_meow_cli("copilot auto prts://112620 --raid --nav-activity 未许之地 --nav-zone 逃离哥伦比亚 --stage-code UR-EX-8", wait=False)
             self.assertTrue(r_nav["ok"])
