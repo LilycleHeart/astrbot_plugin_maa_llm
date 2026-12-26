@@ -1,0 +1,1749 @@
+"""MAA 自主操控插件（v5.3.2 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
+
+核心架构：
+  1. 对主 Agent（小赤羽）暴露极简高层委派工具 `maa_agent(goal)`（加 `maa_status` / `maa_stop` / `maa_screenshot`）。
+  2. 后台拉起独立自主子代理（AstrBot 原生 `context.tool_loop_agent`），手握 6 把静默工具：
+     - `meow(command, wait=False)`、`copilot_match`、`see_screen`、`nav_template`、`touch`、`asst_diag`。
+  3. 严格静默输出原则：
+     - 插件自身与后台子代理一律不向聊天直接发送任何文本、进度或原始日志；
+     - 任务结束后优先通过 AstrBot 原生 `context.agent.run_turn(..., send_to_user=True)`（或兜底 `wake_main_agent(..., source="plugin")`）将内部结果交还主会话 LLM，由主 LLM 按自身人设与对话上下文做极简总结并自动投递到聊天，既 0 污染群聊记录又确保 100% 触发回复。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import json
+import os
+import re
+import shlex
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote
+from weakref import WeakKeyDictionary
+
+import httpx
+import mcp.types as mcp_types
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Image as CompImage
+from astrbot.api.message_components import Plain
+from astrbot.api.star import Context, Star, register
+from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.message.message_event_result import MessageChain
+
+BRIDGE = os.environ.get("MAA_BRIDGE", "http://127.0.0.1:39001").rstrip("/")
+DEFAULT_CLIENT = os.environ.get("MAA_CLIENT", "Bilibili")
+
+MAA_SUBAGENT_SYSTEM_PROMPT = f"""你是专精《明日方舟》与 MAA-Meow CLI 的自主后台执行代理（MAA Autonomous Agent）。
+你的使命：接收用户目标后，**独立、完整、自主地完成全部步骤与出错排障**，最后输出一份简洁清晰的总结汇报给用户。
+
+## 核心工作原则
+1. **自主闭环，绝不半途而废**：
+   - 你运行在后台独立协程里，支持 `wait=true` 阻塞等待任务跑完再走下一步。
+   - 如果需要前置条件（例如抄作业前发现干员箱未同步），**直接执行 `meow("run scan --operbox", wait=true)` 跑完，再紧接着调 `copilot_match` 筛作业、再紧接着 `meow("copilot auto ...", wait=true)` 开打**，绝不要在干员识别完就停手让用户催！
+   - 不确定某个任务有什么参数字段时，自己先调 `meow("caps")` 或 `meow("caps Fight")` 查——上游 MAA-Meow 更新加的任何新任务/新字段你都能动态发现。
+2. **抄作业必须优先走“MaaCore 原生导航模板”（息屏黑屏 100% 可用！）**：
+   - 永远优先先用 `copilot_match(stage=..., raid=...)` 拉取并结合干员箱打分选出 Top 候选作业（它会返回每份作业的 `code`、`savedPath`、`missingOpers`、`underleveled`、`needSupport`、`difficultyMatch`）。
+   - **当目标关卡是活动关 / 复刻关 / EX 关时，先调 `meow("resource hot-update")` 获取最新当期活动名（如 `未许之地`），然后直接用 MaaCore 原生导航模板进关**：
+     - **官方内置活动普通关（如 `UR-8`、`YW-8`）**：直接传 `--nav-task StageBegin --nav-task UR-OpenOpt`（走 MaaCore 官方 `Stages/*.json` 导航节点），命令示例：`meow("copilot auto prts://xxxx --nav-task StageBegin --nav-task UR-OpenOpt", wait=true)`。
+     - **活动 EX / S / MO 关或新活动关（如 `UR-EX-8`）**：直接传 `--nav-activity <活动名> --nav-zone <EX页签关键词> --stage-code <关卡代号>`，例如：
+       `meow("copilot auto prts://112368 --raid --support --nav-activity 未许之地 --nav-zone 逃离哥伦比亚,逃离,哥伦比亚 --stage-code UR-EX-8", wait=true)`
+       （提示：活动页签常带轻微倾斜或艺术字，建议同时给完整名与 2~3 字特征词；底层会自动编译经过真机验证的 MaaCore 导航模板——主界面点「终端」→ 终端左下角点活动 → 活动右侧点分区 → 地图区见到目标关或同区前缀自动 Stop 交棒给 `Copilot`——写入 `overrides/resource/tasks/tasks.json` 并热重载！）
+     - 如需更精细的多步导航模板（例如复杂分层活动），直接调用 `nav_template(action="merge", tasks_json=...)` 写入标准 MaaCore 任务 JSON 并热重载，再用 `--nav-task <入口节点名>` 执行，一次写入永久复用！
+   - **兜底排障（原生息屏 `touch` + `see_screen`）**：
+     - 若首次遇到陌生新活动、不知道 EX 页签叫什么中文名，或者导航模板命中失败触发看门狗中断（`stalled=true` / `stageSwipeCount >= 3`）：
+     - 先用 `see_screen` 看清当前画面（`1280x720`）里的活动名/页签文字，**优先把准确的中文页签词填进 `--nav-zone` 或 `nav_template` 重新走 MaaCore 原生导航模板**；
+     - 遇到突发弹窗或结算界面卡住时，也可用 `touch` 工具点屏（底层已升级为 MAA-Meow 原生 `RemoteService` 触控，息屏可用），确认画面已到目标选关页后再加 `--no-wakeup` 启动 `copilot auto`。
+3. **出错必须自己排障并自愈，不要直接把报错甩给用户**：
+   - 只要 `meow(..., wait=true)` 返回 `ok=false`、`stalled=true` 或 `asst_diag` 出现错误，**立刻调用 `see_screen` 亲眼查看当前虚拟屏画面**，结合 `asst_diag` 诊断根因：
+     - **卡在主页/弹窗/没进活动页**：用 `touch` 关弹窗或手动点进目标选关页，再带 `--no-wakeup` 重跑 `copilot auto`。
+     - **编队失败 / 缺 1 名干员 / 练度略低被拦**：依次尝试加 `--support`（开助战）、加 `--ignore-requirements`（放宽练度要求），或直接换 `copilot_match` 候选清单里的**下一份高分作业**重打！
+     - **战斗翻车 / 代理失败 / 漏怪**：直接换候选清单里的**下一份高分作业**重打！
+     - 自主排障重试上限控制在 3 轮以内，避免死循环。
+4. **严格安全红线（以下情况严禁自作主张，立即停止并在内部结论中写清需用户确认的事项）**：
+   - **严禁未经用户明确许可消耗源石（`useStone`）或吃理智药（`useMedicine`/`--use-sanity-potion`）**。
+   - 若 `see_screen` 看到**理智不足弹窗（且用户未允许吃药）**、**关卡带锁/未解锁**、**活动已关闭**、或 `doctor` 显示 **Root/Shizuku 提权断开**，立刻停手并结束任务，在最终内部结论中只写清这个唯一阻塞原因。
+5. **默认游戏客户端**：`{DEFAULT_CLIENT}`（若用户指定官服/日服等则按用户指定）。
+6. **全程后台静默执行 + 极简内部结论**：
+   - 你在后台完全静默运行，绝不向用户聊天发送任何过程播报；
+   - 全部完成后，你的最终回复只交给主聊天 LLM 做口语化总结，不直接发给用户。请只输出极简核心要点（3~5 行以内）：① 最终结果（成功/失败/需用户决定什么）、② 必要业务信息（如通关关卡/缺什么干员/理智不足等）；不要贴命令、日志、JSON 或冗长中间过程。
+"""
+
+
+# ---------------------------------------------------------------- 网关客户端
+class MeowGatewayClient:
+    """经本机 127.0.0.1:39001 (meow serve-compat) 透传调用 MAA-Meow /api/v1/*。"""
+
+    def __init__(self, base_url: str = BRIDGE):
+        self.base_url = base_url.rstrip("/")
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0))
+
+    async def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            clean = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
+            r = await self.client.get(self.base_url + path, params=clean)
+            return r.json()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    async def post(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            r = await self.client.post(self.base_url + path, json=payload or {})
+            return r.json()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    async def patch(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            r = await self.client.patch(self.base_url + path, json=payload or {})
+            return r.json()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    async def get_bytes(self, path: str) -> tuple[bytes | None, str]:
+        try:
+            r = await self.client.get(self.base_url + path)
+            if r.status_code != 200:
+                try:
+                    msg = r.json().get("error") or f"HTTP {r.status_code}"
+                except Exception:  # noqa: BLE001
+                    msg = f"HTTP {r.status_code}"
+                return None, str(msg)
+            return r.content, ""
+        except Exception as e:  # noqa: BLE001
+            return None, f"{type(e).__name__}: {e}"
+
+    async def aclose(self) -> None:
+        try:
+            await self.client.aclose()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------- 作业打分与日志核验纯函数
+@dataclass
+class CopilotCandidate:
+    code: str
+    copilot_id: int
+    stage_name: str
+    title: str
+    saved_path: str
+    difficulty: int
+    likes: int = 0
+    views: int = 0
+    missing_opers: list[str] = field(default_factory=list)
+    underleveled_opers: list[str] = field(default_factory=list)
+    missing_groups: list[str] = field(default_factory=list)
+    difficulty_match: bool = True
+    score: float = 0.0
+
+    @property
+    def need_support(self) -> bool:
+        return len(self.missing_opers) == 1 and len(self.missing_groups) == 0
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "stageName": self.stage_name,
+            "title": self.title,
+            "savedPath": self.saved_path,
+            "difficulty": self.difficulty,
+            "difficultyMatch": self.difficulty_match,
+            "likes": self.likes,
+            "views": self.views,
+            "missingOpers": self.missing_opers,
+            "missingGroups": self.missing_groups,
+            "underleveled": self.underleveled_opers,
+            "needSupport": self.need_support,
+            "score": round(self.score, 1),
+        }
+
+
+def _norm_stage_token(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def stage_matches_query(query_stage: str, stage_name: str, title: str) -> bool:
+    q = (query_stage or "").strip()
+    if not q:
+        return True
+    q_low = q.lower()
+    hay = f"{stage_name or ''} {title or ''}".lower()
+    if q_low in hay:
+        return True
+    m = re.search(r"(ex|s|tr|mo|h|sv|gt|tw|dh|iw|ic|il|le|he|ur|bb|ep|cr)[-_]?0?(\d+)", q_low)
+    if m:
+        kind, num = m.group(1), int(m.group(2))
+        pats = [f"{kind}-{num}", f"{kind}{num:02d}", f"{kind}_{num:02d}", f"{kind}{num}"]
+        if any(p in hay for p in pats):
+            return True
+    q_norm = _norm_stage_token(q)
+    return bool(q_norm) and q_norm in _norm_stage_token(hay)
+
+
+def score_copilot_against_operbox(
+    *,
+    code: str,
+    copilot_id: int,
+    saved_path: str,
+    data: dict[str, Any],
+    owned_opers: list[dict[str, Any]],
+    want_raid: bool = False,
+    likes: int = 0,
+    views: int = 0,
+) -> CopilotCandidate:
+    owned_map: dict[str, dict[str, Any]] = {}
+    for op in owned_opers or []:
+        name = str(op.get("name") or "").strip()
+        if name:
+            owned_map[name] = op
+
+    doc = data.get("doc") or {}
+    stage_name = str(data.get("stage_name") or "")
+    title = str(doc.get("title") or "")
+    difficulty = int(data.get("difficulty") or 0)
+
+    if want_raid:
+        diff_match = bool(difficulty & 2) or ("突袭" in title)
+    else:
+        diff_match = (difficulty == 0) or bool(difficulty & 1) or ("仅突袭" not in title and "突袭" not in title)
+
+    missing_opers: list[str] = []
+    underleveled: list[str] = []
+    for op in data.get("opers") or []:
+        name = str(op.get("name") or "").strip()
+        if not name:
+            continue
+        mine = owned_map.get(name)
+        if not mine:
+            missing_opers.append(name)
+            continue
+        req = op.get("requirements") or {}
+        req_elite = int(req.get("elite") or 0)
+        req_level = int(req.get("level") or 0)
+        my_elite = int(mine.get("elite") or 0)
+        my_level = int(mine.get("level") or 0)
+        if my_elite < req_elite or (my_elite == req_elite and my_level + 10 < req_level):
+            underleveled.append(f"{name}(需精{req_elite}Lv{req_level}/有精{my_elite}Lv{my_level})")
+
+    missing_groups: list[str] = []
+    for grp in data.get("groups") or []:
+        gname = str(grp.get("name") or "未命名组")
+        gopers = grp.get("opers") or []
+        if gopers and not any(str(go.get("name") or "").strip() in owned_map for go in gopers):
+            missing_groups.append(gname)
+
+    score = 0.0
+    if diff_match:
+        score += 1000.0
+    score -= len(missing_opers) * 400.0
+    score -= len(missing_groups) * 500.0
+    score -= len(underleveled) * 30.0
+    if not owned_opers:
+        score = 500.0 if diff_match else 0.0
+    score += min(likes * 2.0 + views * 0.05, 200.0)
+
+    return CopilotCandidate(
+        code=code,
+        copilot_id=copilot_id,
+        stage_name=stage_name,
+        title=title,
+        saved_path=saved_path,
+        difficulty=difficulty,
+        likes=likes,
+        views=views,
+        missing_opers=missing_opers,
+        underleveled_opers=underleveled,
+        missing_groups=missing_groups,
+        difficulty_match=diff_match,
+        score=score,
+    )
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    i = 2
+    n = len(data)
+    while i + 9 < n and data[i] == 0xFF:
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h = int.from_bytes(data[i + 5 : i + 7], "big")
+            w = int.from_bytes(data[i + 7 : i + 9], "big")
+            if w > 0 and h > 0:
+                return w, h
+            break
+        length = int.from_bytes(data[i + 2 : i + 4], "big")
+        if length < 2:
+            break
+        i += 2 + length
+    return 1280, 720
+
+
+def _is_harmless_core_err(err_text: str) -> bool:
+    s = str(err_text or "")
+    if "set_specific_support_unit" in s and "SupportUnitUsage::Specific" in s:
+        return True
+    if "FightSeries-OldMethodFlag" in s:
+        return True
+    return False
+
+
+def evaluate_run_outcome(
+    final_state: str,
+    run_logs: list[dict[str, Any]],
+    asst_diag: dict[str, Any] | None = None,
+    *,
+    stalled: bool = False,
+    stall_reason: str = "",
+) -> tuple[bool, list[str]]:
+    """精准判定一轮 MAA 执行的真实成败（绝不被 MAA 出错/卡死/被停止后回 IDLE 蒙骗，也不被无害日志误判）。"""
+    diag = asst_diag or {}
+    errors: list[str] = []
+    if stalled:
+        errors.append(f"卡死看门狗触发中断：{stall_reason or '任务长时间无进展'}")
+    log_all_completed = False
+    for item in run_logs:
+        lv = str(item.get("level") or "").upper()
+        content = str(item.get("content") or "")
+        if "任务已全部完成" in content or "全部任务完成" in content:
+            log_all_completed = True
+        # 启动画面/过场瞬间低帧率提示属于性能警告，不直接等同于任务失败
+        if "游戏画面帧率" in content and "任务出错" not in content and "作战失败" not in content:
+            continue
+        if lv == "ERROR" or "任务出错" in content or "代理失败" in content or "作战失败" in content:
+            errors.append(f"[{item.get('time', '')}] {content}")
+        elif "任务已停止" in content and not stalled:
+            errors.append(f"[{item.get('time', '')}] 任务被中断停止（未正常完成）")
+    completed_cleanly = bool(diag.get("hasTaskChainCompleted") or log_all_completed) and not diag.get("hasTaskChainError")
+    if diag.get("hasTaskChainError"):
+        errors.append(f"asst.log TaskChainError (chain={diag.get('taskchain') or '?'})")
+    swipe_cnt = int(diag.get("stageSwipeCount") or 0)
+    if swipe_cnt >= 3 and not completed_cleanly:
+        errors.append(
+            f"MAA 在当前画面原地滑屏找关已达 {swipe_cnt} 次"
+            + (f"（{diag.get('noStageTemplate')}）" if diag.get("noStageTemplate") else "")
+        )
+    for rec in diag.get("failedRecognitions") or []:
+        # 启动唤醒/正常过场期间偶发 cur_retry=3 识别重试，若最终已明确全部完成则视为已自愈
+        if completed_cleanly and "StartUp" in str(rec):
+            continue
+        errors.append(f"连续识别失败: {rec}")
+    for lim in diag.get("exceededLimits") or []:
+        lim_s = str(lim)
+        if not completed_cleanly or lim_s.startswith("CliNav@"):
+            if not diag.get("navReachedStage"):
+                errors.append(f"导航/节点超过最大重试次数: {lim}")
+    if diag.get("missingOperators"):
+        errors.append("缺少作业干员: " + ", ".join(str(x) for x in diag["missingOperators"]))
+    for err in diag.get("errors") or []:
+        if _is_harmless_core_err(str(err)):
+            continue
+        errors.append(f"Core ERR: {err}")
+    if final_state == "ERROR":
+        errors.append("MaaCompositionService 终态为 ERROR")
+    return (len(errors) == 0), errors[:10]
+
+
+# ---------------------------------------------------------------- 进程内 meow CLI 解析执行器
+class _SilentArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+def parse_meow_command(command: str) -> tuple[list[str], bool]:
+    """解析子代理传入的 meow 命令字符串，返回 (tokens, has_wait_flag)。"""
+    tokens = shlex.split((command or "").strip())
+    if tokens and tokens[0].lower() in ("meow", "maameow"):
+        tokens = tokens[1:]
+    has_wait = False
+    cleaned: list[str] = []
+    for tok in tokens:
+        if tok == "--wait":
+            has_wait = True
+        else:
+            cleaned.append(tok)
+    return cleaned, has_wait
+
+
+def _fmt_doctor(d: dict[str, Any]) -> str:
+    if not d.get("ok"):
+        return f"自检失败：{d.get('error', '未知错误')}"
+    clients = d.get("installedClients") or {}
+    installed = [k for k, v in clients.items() if isinstance(v, dict) and v.get("installed") is True]
+    return "\n".join(
+        [
+            f"MAA-Meow：{d.get('appVersion', '?')} (core={d.get('maaCoreVersion') or '?'})",
+            f"资源版本：{d.get('resourceVersion') or '未知'}",
+            f"运行模式：{d.get('runMode', '?')} | 提权：{d.get('configuredBackend', '?')} -> {d.get('remoteState', '?')}",
+            f"默认客户端：{d.get('activeClientType', '?')} | 已安装：{', '.join(installed) or '未检测到'}",
+        ]
+    )
+
+
+def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[str] | None = None) -> str:
+    if not d.get("ok"):
+        return f"MAA-Meow CLI 服务不可用：{d.get('error', '未知错误')}"
+    lines: list[str] = []
+    if agent_status:
+        lines.append(f"自主代理：{agent_status}")
+    if recent_steps:
+        lines.append("最近动作：" + " → ".join(recent_steps[-4:]))
+    state = d.get("state") or "UNKNOWN"
+    running = bool(d.get("running"))
+    lines.extend(
+        [
+            f"MAA 状态：{state}（{'运行中' if running else '空闲'}）",
+            f"模式/提权：{d.get('runMode', '?')} | {d.get('remoteState', '?')}",
+            f"配置/客户端：{d.get('activeProfileName') or '未命名'} | {d.get('clientType', '?')}",
+        ]
+    )
+    vd = int(d.get("backgroundDisplayId") or -1)
+    if vd > 0:
+        lines.append(f"虚拟屏：displayId={vd} ({d.get('backgroundDisplayPackage') or ''})")
+    logs = d.get("recentLogs") or []
+    if logs:
+        tail = "\n".join(f"  [{x.get('time', '')}] {x.get('content', '')}" for x in logs[-4:])
+        lines.append(f"最近日志：\n{tail}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 插件主体
+@register(
+    "astrbot_plugin_maa_llm",
+    "MAA 自主操控代理",
+    "CLI 驱动的自主 MAA 子代理：全程后台静默闭环执行，结束后统一交由主 LLM 精简总结必要信息，插件绝不直发聊天文本",
+    "5.3.2",
+    "agent",
+)
+class MaaLlm(Star):
+    def __init__(self, context: Context):
+        super().__init__(context)
+        self.gw = MeowGatewayClient()
+        self._agent_task: asyncio.Task[Any] | None = None
+        self._agent_status: str = ""
+        self._agent_steps: list[str] = []
+        self._cron_owners: dict[tuple[str, str], str] = {}
+        self._cron_turns: WeakKeyDictionary[AstrMessageEvent, tuple[str, str, str]] = WeakKeyDictionary()
+        self._cron_lock = asyncio.Lock()
+
+    async def initialize(self) -> None:
+        """Load pending job owners before the scheduler starts or after a plugin reload."""
+        await self._refresh_cron_owners()
+
+    async def _refresh_cron_owners(self) -> None:
+        """Remember native tool creators before one-shot jobs disappear on dispatch."""
+        manager = getattr(self.context, "cron_manager", None)
+        if manager is None:
+            return
+        async with self._cron_lock:
+            try:
+                owners = {}
+                for job in await manager.list_jobs("active_agent"):
+                    payload = job.payload
+                    if not job.enabled or not isinstance(payload, dict):
+                        continue
+                    if payload.get("origin") != "tool" or payload.get("allow_admin_role") is not True:
+                        continue
+                    umo, sender = payload.get("session"), payload.get("sender_id")
+                    if isinstance(umo, str) and umo and isinstance(sender, str) and sender:
+                        owners[(umo, job.job_id)] = sender
+                self._cron_owners = owners
+            except Exception:
+                logger.exception("MAA could not refresh scheduled task owners")
+
+    @filter.on_llm_tool_respond()
+    async def track_cron_changes(self, event, tool, tool_args, tool_result) -> None:
+        """Refresh from scheduler records, never from a model's arguments or reply."""
+        if tool.name != "future_task":
+            return
+        action = str((tool_args or {}).get("action") or "").strip().lower()
+        if action in {"create", "edit", "delete"}:
+            await self._refresh_cron_owners()
+
+    @filter.on_agent_begin()
+    async def remember_cron_owner(self, event: AstrMessageEvent, run_context) -> None:
+        """Pin the creator to this turn even if another job updates the pending list."""
+        if getattr(event, "source", None) == "cron" and event.is_admin() and event.source_id:
+            key = (event.unified_msg_origin, event.source_id)
+            owner = self._cron_owners.get(key)
+            if owner:
+                self._cron_turns[event] = (*key, owner)
+
+    # ------------------------------------------------------------ 权限控制
+    def _is_admin(self, event: AstrMessageEvent) -> bool:
+        """Authorize MAA and preserve the verified scheduler creator for follow-up turns.
+
+        Args:
+            event: The inbound chat event or a native programmatic wakeup.
+
+        Returns:
+            Whether the caller may use MAA in this session.
+        """
+        try:
+            if hasattr(event, "get_extra") and event.get_extra("_api_key_allow_admin_role") is False:
+                return False
+            if getattr(event, "source", None) == "cron":
+                # Core resolves the role from the job, but 4.30 uses the group ID
+                # as System's sender. future_task would save that ID on renewal.
+                if (
+                    getattr(event, "event_kind", None) != "agent_wakeup"
+                    or not event.is_admin()
+                    or event.get_extra("_role_resolved") is not True
+                    or not event.source_id
+                ):
+                    return False
+                key = (event.unified_msg_origin, event.source_id)
+                binding = self._cron_turns.get(event)
+                if binding and binding[:2] != key:
+                    return False
+                owner = binding[2] if binding else self._cron_owners.get(key)
+                admins = self.context.get_config(umo=key[0]).get("admins_id") or []
+                if not owner or not isinstance(admins, (list, tuple, set)) or owner not in admins:
+                    logger.warning("MAA cron creator missing or no longer an admin: job=%s", event.source_id)
+                    return False
+                if event.get_sender_id() != owner:
+                    if event.get_sender_id() != event.session_id or event.get_sender_name() != "System":
+                        return False
+                    # Only MAA calls bind identity. Never change the role or delivery UMO.
+                    event.message_obj.sender.user_id = owner
+                    logger.info("MAA restored verified cron creator: job=%s", event.source_id)
+                self._cron_turns[event] = (*key, owner)
+                return True
+            if getattr(event, "event_kind", None) == "agent_wakeup":
+                return event.is_admin()
+            if event.is_admin():
+                return True
+            if event.is_private_chat():
+                return True
+            config = self.context.get_config(umo=event.unified_msg_origin)
+            admins = config.get("admins_id") or []
+            sid = str(event.get_sender_id())
+            return bool(sid) and sid in {str(a) for a in admins}
+        except Exception:
+            logger.exception("MAA authorization failed")
+            return False
+
+    def _deny_msg(self, event: AstrMessageEvent) -> str:
+        if getattr(event, "source", None) == "cron":
+            return (
+                "本次定时任务未能核实原会话的管理员授权，不能操作或截图。"
+                "请管理员在原会话重新发起一次托管并明确是否续约。不要用本轮身份续排。"
+            )
+        return "⚠️ MAA 控制只对管理员开放（会真实操作游戏账号）。请让群主/管理员来操作。"
+
+    def _record_step(self, step: str) -> None:
+        self._agent_steps.append(step)
+        if len(self._agent_steps) > 20:
+            self._agent_steps = self._agent_steps[-20:]
+
+    async def _send_image_only(self, origin: str, image_bytes: bytes | None) -> bool:
+        """仅在用户显式请求查看画面时发送纯图片，绝不发送任何插件文本。"""
+        if not image_bytes:
+            return False
+        try:
+            comps = [CompImage.fromBase64(base64.b64encode(image_bytes).decode("ascii"))]
+            return bool(await self.context.send_message(origin, MessageChain(comps)))
+        except Exception:  # noqa: BLE001
+            logger.exception("maa send_image_only failed")
+            return False
+
+    async def _handoff_to_main_llm(
+        self,
+        event: AstrMessageEvent,
+        *,
+        task_name: str,
+        internal_result: str,
+        is_error: bool = False,
+        tool_name: str = "maa_agent",
+        image_bytes: bytes | None = None,
+        task_finished: bool = False,
+    ) -> None:
+        """将插件/后台任务内部结果交由主会话 LLM 精简总结回复用户，插件自身绝不向聊天直发文本。
+
+        三级投递策略（全部确保主 LLM 自动向聊天发出总结，且绝不直发插件原文）：
+          1. 首选 `context.agent.run_turn(..., send_to_user=True)`：AstrBot 4.30+ 原生 SDK，
+             完整继承主会话人设/历史，直接走 ResultDecorateStage -> RespondStage 发送到聊天，
+             且完全跳过 on_message 插件（0 污染 group_chat_context / livingmemory）。
+          2. 次选 `wake_main_agent(..., source="plugin")`：注意不能用 source="background_task"
+             （AstrBot internal.py 对 background_task/cron 会置 emit_output=False 静默吞掉回复），
+             使用 source="plugin" 才会自动发出回复。
+          3. 终极兜底：带主会话默认人设的 `context.llm_generate` 生成极简总结后发送。
+        """
+        origin = event.unified_msg_origin
+        role = "admin" if self._is_admin(event) else "member"
+        clean_result = (internal_result or "").strip() or ("任务执行异常" if is_error else "任务已完成")
+
+        instructions = "请勿再调用 maa_agent 或任何 MAA 工具，也不要创建定时任务。"
+        if task_finished and role == "admin":
+            instructions = (
+                "请勿再调用 maa_agent 或 maa_stop。可调用 maa_status 核实结果。"
+                "若原委托或已确认的托管偏好要求返图，调用一次 maa_screenshot，失败时如实说明。"
+                "只有原委托明确授权自动接力时，才按 maa-sanity-scheduler 规则核对最新状态、"
+                "用 future_task 先查重再续约，确认创建成功后再报时间。"
+                "本轮身份已通过 MAA 校验，不要仅因唤醒昵称为 System 就改成提醒。"
+                "遇到权限、连接等阻塞，用户已暂停或无法确认下次时间时不要续约。"
+            )
+        handoff_prompt = (
+            f"[后台 MAA 任务回执（系统内部消息）]\n{instructions}\n"
+            f"任务：{task_name}\n"
+            f"状态：{'未完成/异常' if is_error else '已完成'}\n"
+            f"内部结果：\n{clean_result[:2500]}\n\n"
+            "请用你平时和用户聊天的自然语气，用 1~3 句话简短告诉用户结果。\n"
+            "严格要求：只保留对用户必要的信息（完成了什么 / 成没成 / 若未成写清唯一原因或需用户决定什么）；"
+            "严禁原样粘贴或复述工具名、作业编号、命令行、日志、错误栈或中间排障步骤。"
+        )
+
+        # 1. 首选 AstrBot 4.30+ 原生 AgentService.run_turn（emit_output=True 且 0 污染群聊捕获）
+        agent_svc = getattr(self.context, "agent", None)
+        if agent_svc is not None and hasattr(agent_svc, "run_turn"):
+            try:
+                from astrbot.core.agent.input import PlainInput
+
+                run = await agent_svc.run_turn(
+                    umo=origin,
+                    input_message=[PlainInput(text=handoff_prompt)],
+                    send_to_user=True,
+                    source_event=event,
+                )
+                # 补齐 group 对象，避免开启 group_name_display 时产生无害告警日志
+                try:
+                    src_group = getattr(getattr(event, "message_obj", None), "group", None)
+                    ev = getattr(run, "_event", None)
+                    if src_group is not None and ev is not None and getattr(ev, "message_obj", None) is not None:
+                        if getattr(ev.message_obj, "group", None) is None:
+                            import copy
+
+                            ev.message_obj.group = copy.copy(src_group)
+                except Exception:  # noqa: BLE001
+                    pass
+
+                turn_res = await run.result()
+                status_val = str(getattr(getattr(turn_res, "status", None), "value", getattr(turn_res, "status", "")))
+                reply_text = (getattr(turn_res, "text", "") or "").strip()
+                if status_val.lower() not in ("failed", "cancelled") and reply_text:
+                    logger.info(
+                        "maa handoff via context.agent.run_turn succeeded: umo=%s status=%s reply_len=%d",
+                        origin,
+                        status_val,
+                        len(reply_text),
+                    )
+                    return
+                logger.warning(
+                    "maa handoff via context.agent.run_turn produced empty/failed turn (status=%s, len=%d), trying wake_main_agent",
+                    status_val,
+                    len(reply_text),
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("context.agent.run_turn failed (%s), falling back to wake_main_agent(source='plugin')", e)
+
+        # 2. 次选 wake_main_agent（必须用 source="plugin"，确保 internal.py 中 emit_output=True 真正发信！）
+        try:
+            from astrbot.core.agent_wakeup import wake_main_agent
+
+            content: list[Any] = [mcp_types.TextContent(type="text", text=clean_result)]
+            if image_bytes:
+                content.append(
+                    mcp_types.ImageContent(
+                        type="image",
+                        data=base64.b64encode(image_bytes).decode("ascii"),
+                        mimeType="image/jpeg",
+                    )
+                )
+            call_result = mcp_types.CallToolResult(content=content, isError=is_error)
+            await wake_main_agent(
+                self.context,
+                umo=origin,
+                source="plugin",
+                source_id=f"maa-{int(time.time() * 1000)}",
+                user_prompt=handoff_prompt,
+                role=role,
+                tool_result=(tool_name, call_result),
+                source_event=event,
+            )
+            logger.info("maa handoff queued via wake_main_agent(source='plugin'): umo=%s", origin)
+            return
+        except Exception as e:  # noqa: BLE001
+            logger.warning("wake_main_agent(source='plugin') unavailable (%s), falling back to persona llm_generate", e)
+
+        # 3. 兜底：若旧版 AstrBot 不支持上述接口，仍由 LLM 结合主会话人设做极简总结，绝不直发插件原文
+        try:
+            provider_id = await self.context.get_current_chat_provider_id(origin)
+            sys_prompt = (
+                "你是用户当前对话的聊天助手。请根据后台任务结果，用自然简洁的 1~2 句话告诉用户必要结论，"
+                "不要包含任何插件术语、代码、日志、作业编号或命令。"
+            )
+            try:
+                pm = getattr(self.context, "persona_manager", None)
+                if pm is not None and hasattr(pm, "get_default_persona_v3"):
+                    persona = await pm.get_default_persona_v3(origin)
+                    if isinstance(persona, dict) and persona.get("prompt"):
+                        sys_prompt = str(persona["prompt"]) + "\n\n" + sys_prompt
+            except Exception:  # noqa: BLE001
+                pass
+            resp = await self.context.llm_generate(
+                chat_provider_id=provider_id,
+                prompt=handoff_prompt,
+                system_prompt=sys_prompt,
+            )
+            summary = (getattr(resp, "completion_text", "") or "").strip()
+            if summary:
+                await self.context.send_message(origin, MessageChain([Plain(summary)]))
+        except Exception:  # noqa: BLE001
+            logger.exception("maa fallback llm summary failed; suppressing raw plugin text")
+
+    # ------------------------------------------------------------ 等待与核验
+    async def _last_log_id(self) -> int:
+        res = await self.gw.get("/api/v1/logs", {"tail": 1})
+        return int(res.get("lastId") or 0) if res.get("ok") else 0
+
+    async def _wait_for_completion(
+        self,
+        since_log_id: int,
+        timeout_sec: float = 1800.0,
+        stall_sec: float = 210.0,
+    ) -> dict[str, Any]:
+        started = time.time()
+        saw_running = False
+        idle_ticks = 0
+        final_state = "IDLE"
+        last_seen_log_id = since_log_id
+        last_progress_ts = started
+        last_diag_check_ts = started
+        stalled = False
+        stall_reason = ""
+        diag: dict[str, Any] = {}
+
+        while time.time() - started < timeout_sec:
+            await asyncio.sleep(4)
+            now = time.time()
+            st = await self.gw.get("/api/v1/status")
+            if not st.get("ok"):
+                continue
+            running = bool(st.get("running"))
+            final_state = str(st.get("state") or "IDLE")
+            recent_logs = st.get("recentLogs") or []
+            if recent_logs:
+                newest_id = int(recent_logs[-1].get("id") or 0)
+                if newest_id > last_seen_log_id:
+                    last_seen_log_id = newest_id
+                    last_progress_ts = now
+            if running:
+                saw_running = True
+                idle_ticks = 0
+                # 卡死看门狗：每 18 秒抽查一次 asst_diag，第一时间识破“无导航模板原地滑屏死循环”
+                if now - last_diag_check_ts >= 18.0:
+                    last_diag_check_ts = now
+                    cur_diag = await self.gw.get("/api/v1/ext/asst_diag", {"lines": 800})
+                    if cur_diag.get("ok"):
+                        diag = cur_diag
+                        swipe_cnt = int(cur_diag.get("stageSwipeCount") or 0)
+                        if swipe_cnt >= 3 and not cur_diag.get("hasTaskChainCompleted"):
+                            stalled = True
+                            no_tpl = cur_diag.get("noStageTemplate") or ""
+                            stall_reason = (
+                                f"MAA 原地滑屏找关已循环 {swipe_cnt} 次"
+                                + (f"（{no_tpl}）" if no_tpl else "")
+                                + "，疑似停在主界面或非目标活动选关页"
+                            )
+                            await self.gw.post("/api/v1/stop", {"closeGame": False})
+                            break
+                # 通用无进展看门狗：超过 stall_sec 毫无新日志
+                if now - last_progress_ts >= stall_sec:
+                    stalled = True
+                    stall_reason = f"连续 {int(now - last_progress_ts)} 秒无任何新进展日志"
+                    await self.gw.post("/api/v1/stop", {"closeGame": False})
+                    break
+                continue
+            idle_ticks += 1
+            if saw_running or (now - started >= 12.0 and idle_ticks >= 2):
+                break
+        else:
+            return {
+                "ok": False,
+                "timedOut": True,
+                "stalled": True,
+                "finalState": final_state,
+                "errors": ["等待任务超时"],
+                "hint": "任务超时，请调用 see_screen 检查画面并决定排障或停止。",
+            }
+
+        await asyncio.sleep(1.5)
+        logs_resp = await self.gw.get("/api/v1/logs", {"sinceId": since_log_id})
+        run_logs = logs_resp.get("logs") or [] if logs_resp.get("ok") else []
+        fresh_diag = await self.gw.get("/api/v1/ext/asst_diag", {"lines": 800})
+        if fresh_diag.get("ok"):
+            diag = fresh_diag
+
+        ok, errors = evaluate_run_outcome(
+            final_state,
+            run_logs,
+            diag,
+            stalled=stalled,
+            stall_reason=stall_reason,
+        )
+        hint = ""
+        if not ok:
+            if int(diag.get("stageSwipeCount") or 0) >= 3 or diag.get("noStageTemplate"):
+                hint = (
+                    "MaaCore 未找到该关卡（已自动停掉原地滑屏）。"
+                    "请先调 see_screen 看清当前画面与活动/EX 页签中文名，优先使用原生导航模板重试："
+                    "meow('copilot auto <code_or_path> [--raid] [--support] --nav-activity <活动名> --nav-zone <EX页签名> --stage-code <关代号>', wait=true)，"
+                    "或用 nav_template 写入自定义 MaaCore 导航模板（息屏 100% 原生运行）！"
+                )
+            else:
+                hint = "任务出错或被中断，请立即调用 see_screen 检查当前虚拟屏画面并自主排障重试或换方案。"
+        return {
+            "ok": ok,
+            "stalled": stalled,
+            "stallReason": stall_reason,
+            "finalState": final_state,
+            "elapsedSec": round(time.time() - started, 1),
+            "errors": errors,
+            "logs": [f"[{x.get('time', '')}] [{x.get('level', '')}] {x.get('content', '')}" for x in run_logs[-20:]],
+            "asstDiag": {
+                "taskchain": diag.get("taskchain", ""),
+                "hasTaskChainError": diag.get("hasTaskChainError", False),
+                "noStageTemplate": diag.get("noStageTemplate", ""),
+                "stageSwipeCount": diag.get("stageSwipeCount", 0),
+                "lastSubtask": diag.get("lastSubtask", ""),
+                "navReachedStage": diag.get("navReachedStage", False),
+                "exceededLimits": diag.get("exceededLimits", []),
+                "missingOperators": diag.get("missingOperators", []),
+                "subtaskErrors": diag.get("subtaskErrors", []),
+                "failedRecognitions": diag.get("failedRecognitions", []),
+                "errors": diag.get("errors", []),
+            },
+            "hint": hint,
+        }
+
+    # ------------------------------------------------------------ CLI 语法异步派发器
+    async def _exec_meow_cli(self, command: str, wait: bool = False) -> dict[str, Any]:
+        tokens, flag_wait = parse_meow_command(command)
+        should_wait = bool(wait or flag_wait)
+        if not tokens:
+            return {"ok": False, "error": "空命令。可用子命令: doctor/status/caps/run/raw/copilot/data/logs/profile/schedule/resource/game/settings/stop"}
+
+        cmd = tokens[0].lower()
+        rest = tokens[1:]
+        self._record_step(f"meow {command[:60]}")
+
+        if cmd == "doctor":
+            return await self.gw.get("/api/v1/doctor")
+        if cmd == "status":
+            return await self.gw.get("/api/v1/status")
+        if cmd == "caps":
+            data = await self.gw.get("/api/v1/capabilities")
+            if rest and data.get("ok"):
+                key = rest[0].strip().lower()
+                for t in data.get("taskTypes") or []:
+                    if key in (str(t.get("type", "")).lower(), str(t.get("enum", "")).lower()):
+                        return {"ok": True, "taskType": t}
+                for r in data.get("rawTaskTypes") or []:
+                    if key in (str(r.get("value", "")).lower(), str(r.get("enum", "")).lower()):
+                        val = r.get("value")
+                        hint = (
+                            "这是 MaaCore 底层作业任务，请直接用 `copilot_match` + `meow('copilot auto <code_or_path> [--raid] [--support] --nav-activity ... --nav-zone ... --stage-code ...', wait=true)`。"
+                            if str(val).lower() == "copilot"
+                            else f"这是底层 MaaTaskType，可通过 `meow('raw {val} ...', wait=true)` 调用。"
+                        )
+                        return {"ok": True, "rawTaskType": r, "hint": hint}
+                return {"ok": False, "error": f"未找到任务类型: {rest[0]}"}
+            # 精简字段名输出，节省子代理上下文 Token
+            if data.get("ok"):
+                return {
+                    "ok": True,
+                    "taskTypes": [
+                        {
+                            "type": t.get("type"),
+                            "displayName": t.get("displayName"),
+                            "fields": list((t.get("fields") or {}).keys()),
+                        }
+                        for t in (data.get("taskTypes") or [])
+                    ],
+                    "rawTaskTypes": [r.get("value") for r in (data.get("rawTaskTypes") or [])],
+                }
+            return data
+
+        if cmd == "stop":
+            close_game = "--close-game" in rest
+            return await self.gw.post("/api/v1/stop", {"closeGame": close_game})
+
+        if cmd == "wait":
+            since_id = await self._last_log_id()
+            return await self._wait_for_completion(since_id)
+
+        if cmd == "logs":
+            tail = 40
+            for i, tok in enumerate(rest):
+                if tok == "--tail" and i + 1 < len(rest):
+                    tail = int(rest[i + 1])
+            return await self.gw.get("/api/v1/logs", {"tail": tail})
+
+        if cmd == "data":
+            if not rest:
+                return {"ok": False, "error": "用法: data operbox [--rarity 6] [--query 干员名] | data depot [--top 30]"}
+            sub = rest[0].lower()
+            if sub == "operbox":
+                p = _SilentArgumentParser(add_help=False)
+                p.add_argument("--rarity", type=int, default=None)
+                p.add_argument("--query", default="")
+                ns = p.parse_args(rest[1:])
+                d = await self.gw.get("/api/v1/data/operbox")
+                if not d.get("ok"):
+                    return d
+                owned = (d.get("data") or {}).get("owned") or []
+                if ns.query:
+                    q = ns.query.strip()
+                    hits = [o for o in owned if q in str(o.get("name") or "")]
+                    return {"ok": True, "hasSynced": d.get("hasSynced"), "query": q, "found": len(hits) > 0, "matches": hits}
+                if ns.rarity is not None:
+                    filtered = [o for o in owned if int(o.get("rarity") or 0) == ns.rarity]
+                    return {
+                        "ok": True,
+                        "hasSynced": d.get("hasSynced"),
+                        "ownedCount": len(owned),
+                        "rarity": ns.rarity,
+                        "operators": [f"{o.get('name')}(精{o.get('elite', 0)}Lv{o.get('level', 0)})" for o in filtered],
+                    }
+                six = [o.get("name") for o in owned if int(o.get("rarity") or 0) == 6]
+                return {
+                    "ok": True,
+                    "hasSynced": d.get("hasSynced"),
+                    "ownedCount": len(owned),
+                    "notOwnedCount": d.get("notOwnedCount", 0),
+                    "sixStarCount": len(six),
+                    "sixStar": six,
+                }
+            if sub == "depot":
+                p = _SilentArgumentParser(add_help=False)
+                p.add_argument("--top", type=int, default=30)
+                ns = p.parse_args(rest[1:])
+                d = await self.gw.get("/api/v1/data/depot")
+                if not d.get("ok"):
+                    return d
+                items = (d.get("data") or {}).get("items") or {}
+                top = sorted(items.items(), key=lambda kv: -int(kv[1] or 0))[: ns.top]
+                return {"ok": True, "hasSynced": d.get("hasSynced"), "itemCount": len(items), "topItems": dict(top)}
+            return {"ok": False, "error": f"未知 data 子命令: {sub}"}
+
+        if cmd == "profile":
+            sub = rest[0].lower() if rest else "list"
+            if sub == "list":
+                return await self.gw.get("/api/v1/profiles")
+            if sub == "show" and len(rest) >= 2:
+                return await self.gw.get(f"/api/v1/profiles/{quote(rest[1], safe='')}")
+            if sub == "switch" and len(rest) >= 2:
+                return await self.gw.post(f"/api/v1/profiles/{quote(rest[1], safe='')}/switch")
+            if sub == "create":
+                return await self.gw.post("/api/v1/profiles", {"name": rest[1]} if len(rest) >= 2 else {})
+            return {"ok": False, "error": "用法: profile list | show <id> | switch <id> | create [name]"}
+
+        if cmd == "schedule":
+            sub = rest[0].lower() if rest else "list"
+            if sub == "list":
+                return await self.gw.get("/api/v1/schedules")
+            if sub in ("enable", "disable") and len(rest) >= 2:
+                return await self.gw.post(
+                    f"/api/v1/schedules/{quote(rest[1], safe='')}/enabled",
+                    {"enabled": sub == "enable"},
+                )
+            return {"ok": False, "error": "用法: schedule list | enable <id> | disable <id>"}
+
+        if cmd == "resource":
+            sub = rest[0].lower() if rest else "status"
+            if sub == "status":
+                return await self.gw.get("/api/v1/resource/status")
+            if sub == "check":
+                return await self.gw.post("/api/v1/resource/check")
+            if sub == "update":
+                return await self.gw.post("/api/v1/resource/update")
+            if sub == "hot-update":
+                client = rest[1] if len(rest) >= 2 else DEFAULT_CLIENT
+                res = await self.gw.post("/api/v1/resource/hot-update", {"clientType": client})
+                if res.get("ok") and isinstance(res.get("stageActivity"), dict):
+                    # 精简提取当前活动摘要，节省上下文 Token
+                    off = (res["stageActivity"].get("Official") or {}).get("sideStoryStage") or {}
+                    activities = []
+                    for k, v in off.items():
+                        act = (v or {}).get("Activity") or {}
+                        stages = [s.get("Value") for s in ((v or {}).get("Stages") or []) if isinstance(s, dict)]
+                        activities.append({"key": k, "stageName": act.get("StageName", ""), "tip": act.get("Tip", ""), "stages": stages[:6]})
+                    return {
+                        "ok": True,
+                        "completed": res.get("completed"),
+                        "revision": res.get("revision"),
+                        "coreRevision": res.get("coreRevision"),
+                        "activities": activities,
+                    }
+                return res
+            return {"ok": False, "error": "用法: resource status | check | update | hot-update [client]"}
+
+        if cmd == "overrides":
+            sub = rest[0].lower() if rest else "get"
+            if sub == "get":
+                return await self.gw.get("/api/v1/overrides/tasks")
+            if sub == "merge" and len(rest) >= 2:
+                tasks_obj = json.loads(rest[1])
+                return await self.gw.post("/api/v1/overrides/tasks", {"mode": "merge", "enabled": True, "tasks": tasks_obj})
+            if sub == "delete" and len(rest) >= 2:
+                return await self.gw.post("/api/v1/overrides/tasks", {"mode": "merge", "enabled": True, "deleteKeys": rest[1:]})
+            return {"ok": False, "error": "用法: overrides get | merge '<json>' | delete <key...>"}
+
+        if cmd == "game":
+            sub = rest[0].lower() if rest else ""
+            client = rest[1] if len(rest) >= 2 else DEFAULT_CLIENT
+            if sub == "launch":
+                return await self.gw.post("/api/v1/game/launch", {"clientType": client})
+            if sub == "close":
+                return await self.gw.post("/api/v1/game/close", {"clientType": client})
+            return {"ok": False, "error": "用法: game launch [client] | close [client]"}
+
+        if cmd == "settings":
+            sub = rest[0].lower() if rest else "get"
+            if sub == "get":
+                return await self.gw.get("/api/v1/settings")
+            if sub == "set":
+                p = _SilentArgumentParser(add_help=False)
+                p.add_argument("--run-mode", choices=["BACKGROUND", "FOREGROUND"], default=None)
+                ns = p.parse_args(rest[1:])
+                body = {"runMode": ns.run_mode} if ns.run_mode else {}
+                return await self.gw.patch("/api/v1/settings", body)
+            return {"ok": False, "error": "用法: settings get | set --run-mode BACKGROUND|FOREGROUND"}
+
+        if cmd == "copilot":
+            if not rest:
+                return {"ok": False, "error": "用法: copilot search|inspect|auto ..."}
+            sub = rest[0].lower()
+            if sub == "search":
+                p = _SilentArgumentParser(add_help=False)
+                p.add_argument("keyword", nargs="?", default="")
+                p.add_argument("--level", default="")
+                p.add_argument("--operator", default="")
+                p.add_argument("--raid", action="store_true")
+                p.add_argument("--limit", type=int, default=10)
+                ns = p.parse_args(rest[1:])
+                res = await self.gw.get(
+                    "/api/v1/copilot/search",
+                    {"keyword": ns.keyword, "level": ns.level, "operator": ns.operator, "limit": ns.limit},
+                )
+                if ns.raid and res.get("ok") and isinstance(res.get("items"), list):
+                    raid_items = [
+                        it for it in res["items"]
+                        if any(w in (str(it.get("title") or "") + " " + str(it.get("stageName") or "")) for w in ("突袭", "难", "EX", "通用", "均可"))
+                    ]
+                    if raid_items:
+                        res = dict(res, items=raid_items)
+                return res
+            if sub == "inspect" and len(rest) >= 2:
+                return await self.gw.post("/api/v1/copilot/inspect", {"code": rest[1]})
+            if sub in ("auto", "run"):
+                p = _SilentArgumentParser(add_help=False)
+                p.add_argument("source")
+                p.add_argument("--raid", action="store_true")
+                p.add_argument("--times", type=int, default=1)
+                p.add_argument("--client", default=DEFAULT_CLIENT)
+                p.add_argument("--support", action="store_true")
+                p.add_argument("--ignore-requirements", "--ignore-req", dest="ignore_req", action="store_true")
+                p.add_argument("--use-sanity-potion", action="store_true")
+                p.add_argument("--no-formation", action="store_true")
+                p.add_argument("--no-wakeup", action="store_true")
+                p.add_argument("--nav-task", dest="nav_tasks", action="append", default=[])
+                p.add_argument("--nav-activity", default="")
+                p.add_argument("--nav-zone", default="")
+                p.add_argument("--stage-code", default="")
+                p.add_argument("--force", action="store_true", default=True)
+                ns = p.parse_args(rest[1:])
+                since_id = await self._last_log_id()
+                body: dict[str, Any] = {
+                    "raid": ns.raid,
+                    "times": max(1, ns.times),
+                    "clientType": ns.client,
+                    "formation": not ns.no_formation,
+                    "support": ns.support,
+                    "ignoreRequirements": ns.ignore_req,
+                    "useSanityPotion": ns.use_sanity_potion,
+                    "wakeup": not ns.no_wakeup,
+                    "force": ns.force,
+                }
+                if ns.nav_tasks:
+                    body["navTasks"] = list(ns.nav_tasks)
+                if ns.nav_activity:
+                    body["navActivity"] = ns.nav_activity
+                if ns.nav_zone:
+                    body["navZone"] = ns.nav_zone
+                if ns.stage_code:
+                    body["stageCode"] = ns.stage_code
+                if ns.source.startswith("/"):
+                    body["savedPath"] = ns.source
+                else:
+                    body["code"] = ns.source
+                start_res = await self.gw.post("/api/v1/ext/copilot/auto", body)
+                if not start_res.get("ok") or not should_wait:
+                    return start_res
+                wait_res = await self._wait_for_completion(since_id)
+                return {"start": start_res, **wait_res}
+            return {"ok": False, "error": f"未知 copilot 子命令: {sub}"}
+
+        if cmd == "raw":
+            if not rest:
+                return {"ok": False, "error": "用法: raw <MaaTaskType> '<json>' [--client Bilibili] [--force]"}
+            p = _SilentArgumentParser(add_help=False)
+            p.add_argument("task_type")
+            p.add_argument("params_json", nargs="?", default="{}")
+            p.add_argument("--client", default=DEFAULT_CLIENT)
+            p.add_argument("--force", action="store_true", default=True)
+            ns = p.parse_args(rest)
+            parsed_params = json.loads(ns.params_json) if ns.params_json else {}
+            since_id = await self._last_log_id()
+            start_res = await self.gw.post(
+                "/api/v1/raw",
+                {"type": ns.task_type, "params": parsed_params, "clientType": ns.client, "force": ns.force},
+            )
+            if not start_res.get("ok") or not should_wait:
+                return start_res
+            wait_res = await self._wait_for_completion(since_id)
+            return {"start": start_res, **wait_res}
+
+        if cmd == "run":
+            since_id = await self._last_log_id()
+            payload = self._parse_run_subcommand(rest)
+            start_res = await self.gw.post("/api/v1/run", payload)
+            if not start_res.get("ok") or not should_wait:
+                return start_res
+            wait_res = await self._wait_for_completion(since_id)
+            return {"start": start_res, **wait_res}
+
+        return {"ok": False, "error": f"不支持的 meow 子命令: {cmd}"}
+
+    def _parse_run_subcommand(self, rest: list[str]) -> dict[str, Any]:
+        preset = rest[0].lower() if rest and not rest[0].startswith("-") else ""
+        if preset == "daily":
+            p = _SilentArgumentParser(add_help=False)
+            p.add_argument("--stage", default="")
+            p.add_argument("--times", type=int, default=None)
+            p.add_argument("--medicine", type=int, default=0)
+            p.add_argument("--client", default=DEFAULT_CLIENT)
+            p.add_argument("--no-wakeup", action="store_true")
+            p.add_argument("--no-recruit", action="store_true")
+            p.add_argument("--no-infrast", action="store_true")
+            p.add_argument("--no-fight", action="store_true")
+            p.add_argument("--no-mall", action="store_true")
+            p.add_argument("--no-award", action="store_true")
+            p.add_argument("--force", action="store_true", default=True)
+            ns = p.parse_args(rest[1:])
+            tasks: list[dict[str, Any]] = []
+            if not ns.no_wakeup:
+                tasks.append({"type": "WakeUp", "params": {"clientType": ns.client}})
+            if not ns.no_recruit:
+                tasks.append({"type": "Recruit", "params": {}})
+            if not ns.no_infrast:
+                tasks.append({"type": "Infrast", "params": {}})
+            if not ns.no_fight:
+                fp: dict[str, Any] = {}
+                if ns.stage:
+                    fp["stage1"] = ns.stage
+                if ns.times is not None:
+                    fp["hasTimesLimited"] = True
+                    fp["maxTimes"] = ns.times
+                if ns.medicine > 0:
+                    fp["useMedicine"] = True
+                    fp["medicineNumber"] = ns.medicine
+                tasks.append({"type": "Fight", "params": fp})
+            if not ns.no_mall:
+                tasks.append({"type": "Mall", "params": {}})
+            if not ns.no_award:
+                tasks.append({"type": "Award", "params": {}})
+            return {"tasks": tasks, "clientType": ns.client, "force": ns.force, "label": "agent-daily"}
+
+        if preset == "fight":
+            p = _SilentArgumentParser(add_help=False)
+            p.add_argument("--stage", required=True)
+            p.add_argument("--times", type=int, default=None)
+            p.add_argument("--medicine", type=int, default=0)
+            p.add_argument("--client", default=DEFAULT_CLIENT)
+            p.add_argument("--no-wakeup", action="store_true")
+            p.add_argument("--force", action="store_true", default=True)
+            ns = p.parse_args(rest[1:])
+            fp = {"stage1": ns.stage}
+            if ns.times is not None:
+                fp["hasTimesLimited"] = True
+                fp["maxTimes"] = ns.times
+            if ns.medicine > 0:
+                fp["useMedicine"] = True
+                fp["medicineNumber"] = ns.medicine
+            tasks = [] if ns.no_wakeup else [{"type": "WakeUp", "params": {"clientType": ns.client}}]
+            tasks.append({"type": "Fight", "params": fp})
+            return {"tasks": tasks, "clientType": ns.client, "force": ns.force, "label": f"agent-fight-{ns.stage}"}
+
+        if preset == "scan":
+            p = _SilentArgumentParser(add_help=False)
+            p.add_argument("--operbox", action="store_true")
+            p.add_argument("--depot", action="store_true")
+            p.add_argument("--client", default=DEFAULT_CLIENT)
+            p.add_argument("--no-wakeup", action="store_true")
+            p.add_argument("--force", action="store_true", default=True)
+            ns = p.parse_args(rest[1:])
+            ob = ns.operbox or (not ns.operbox and not ns.depot)
+            tasks = [] if ns.no_wakeup else [{"type": "WakeUp", "params": {"clientType": ns.client}}]
+            tasks.append(
+                {
+                    "type": "UserDataUpdate",
+                    "params": {"updateOperBox": ob, "updateDepot": ns.depot, "triggerInterval": "EVERY_TIME"},
+                }
+            )
+            return {"tasks": tasks, "clientType": ns.client, "force": ns.force, "label": "agent-scan"}
+
+        p = _SilentArgumentParser(add_help=False)
+        p.add_argument("--profile", default=None)
+        p.add_argument("--tasks-json", default="")
+        p.add_argument("--client", default=DEFAULT_CLIENT)
+        p.add_argument("--force", action="store_true", default=True)
+        ns = p.parse_args(rest)
+        body: dict[str, Any] = {"clientType": ns.client, "force": ns.force, "label": "agent-run"}
+        if ns.tasks_json:
+            parsed = json.loads(ns.tasks_json)
+            body["tasks"] = [parsed] if isinstance(parsed, dict) else parsed
+        elif ns.profile:
+            body["profile"] = ns.profile
+        return body
+
+    # ------------------------------------------------------------ 构造自主 MAA Sub-Agent 工具集
+    def _build_subagent_toolset(self, origin: str, provider_id: str) -> ToolSet:
+        async def _tool_meow(event: AstrMessageEvent, command: str, wait: bool = False) -> str:
+            self._agent_status = f"执行 CLI: meow {command[:60]}" + (" (等待完成)" if wait else "")
+            try:
+                res = await self._exec_meow_cli(command, wait=bool(wait))
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            return json.dumps(res, ensure_ascii=False)[:6000]
+
+        async def _tool_copilot_match(
+            event: AstrMessageEvent,
+            stage: str,
+            raid: bool = False,
+            limit: int = 10,
+        ) -> str:
+            self._agent_status = f"按干员箱匹配 {stage}{'（突袭）' if raid else ''} 作业..."
+            self._record_step(f"copilot_match {stage}")
+            operbox = await self.gw.get("/api/v1/data/operbox")
+            owned = (operbox.get("data") or {}).get("owned") or []
+
+            # 支持直接传入神秘代码 prts://12345 对干员箱做精确体检
+            if re.match(r"^(?:prts://|maa://)\d+$", (stage or "").strip(), re.IGNORECASE):
+                fetched = await self.gw.post("/api/v1/ext/copilot/fetch_and_save", {"code": stage.strip()})
+                if not fetched.get("ok"):
+                    return json.dumps({"ok": False, "error": fetched.get("error")}, ensure_ascii=False)
+                cand = score_copilot_against_operbox(
+                    code=fetched.get("code") or stage.strip(),
+                    copilot_id=int(fetched.get("id") or 0),
+                    saved_path=str(fetched.get("savedPath") or ""),
+                    data=fetched.get("data") or {},
+                    owned_opers=owned,
+                    want_raid=bool(raid),
+                )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "stage": cand.stage_name or stage,
+                        "raid": bool(raid),
+                        "operboxSynced": bool(owned),
+                        "ownedCount": len(owned),
+                        "candidates": [cand.to_summary()],
+                    },
+                    ensure_ascii=False,
+                )
+
+            req_limit = max(5, min(int(limit or 10) * 2, 24))
+            search_res = await self.gw.get(
+                "/api/v1/copilot/search",
+                {"level": stage, "limit": req_limit, "orderBy": "hot"},
+            )
+            if not search_res.get("ok"):
+                return json.dumps({"ok": False, "error": search_res.get("error")}, ensure_ascii=False)
+
+            raw_items = search_res.get("items") or []
+            if not raw_items:
+                kw_res = await self.gw.get(
+                    "/api/v1/copilot/search",
+                    {"keyword": stage, "limit": req_limit, "orderBy": "hot"},
+                )
+                if kw_res.get("ok"):
+                    raw_items = kw_res.get("items") or []
+            matched = [it for it in raw_items if stage_matches_query(stage, it.get("stageName", ""), it.get("title", ""))]
+            if not matched:
+                matched = raw_items[:8]
+
+            scored: list[CopilotCandidate] = []
+            for it in matched[: max(3, min(int(limit or 10), 12))]:
+                c_code = str(it.get("code") or "")
+                if not c_code:
+                    continue
+                fetched = await self.gw.post("/api/v1/ext/copilot/fetch_and_save", {"code": c_code})
+                if not fetched.get("ok"):
+                    continue
+                scored.append(
+                    score_copilot_against_operbox(
+                        code=fetched.get("code") or c_code,
+                        copilot_id=int(fetched.get("id") or 0),
+                        saved_path=str(fetched.get("savedPath") or ""),
+                        data=fetched.get("data") or {},
+                        owned_opers=owned,
+                        want_raid=bool(raid),
+                        likes=int(it.get("like") or 0),
+                        views=int(it.get("views") or 0),
+                    )
+                )
+            scored.sort(key=lambda c: c.score, reverse=True)
+            out = {
+                "ok": True,
+                "stage": stage,
+                "raid": bool(raid),
+                "operboxSynced": bool(owned),
+                "ownedCount": len(owned),
+                "candidates": [c.to_summary() for c in scored[:6]],
+                "tip": (
+                    "operboxSynced=false，建议先执行 meow('run scan --operbox', wait=true) 同步干员箱再筛选。"
+                    if not owned
+                    else "可直接挑第一条缺口为 0 或 needSupport=true 的作业执行 meow('copilot auto <code> [--raid] [--support]', wait=true)。"
+                ),
+            }
+            return json.dumps(out, ensure_ascii=False)
+
+        async def _tool_see_screen(
+            event: AstrMessageEvent,
+            question: str = "请描述当前游戏画面停在哪个界面、有什么弹窗/报错/锁图标/理智不足提示，以及关键可点击按钮在画面中的像素坐标？",
+        ) -> mcp_types.CallToolResult:
+            self._agent_status = "正在查看虚拟屏画面排障..."
+            self._record_step("see_screen")
+            img_bytes, err = await self.gw.get_bytes("/api/v1/screenshot")
+            if not img_bytes:
+                return mcp_types.CallToolResult(
+                    content=[mcp_types.TextContent(type="text", text=f"抓取虚拟屏截图失败：{err}")]
+                )
+            w, h = _jpeg_size(img_bytes)
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+
+            # 双保险：同步做一次多模态视觉解读塞进 TextContent，避免中转忽略 tool ImageContent
+            vision_desc = ""
+            if provider_id:
+                try:
+                    vresp = await self.context.llm_generate(
+                        chat_provider_id=provider_id,
+                        prompt=(
+                            f"你是明日方舟视觉观察员，当前截图分辨率为 {w}x{h} 像素（左上角为 (0,0)，右下角为 ({w},{h})）。"
+                            f"请用简洁中文准确回答：{question}\n"
+                            "如果画面中有需要点击的按钮/活动横幅/关卡入口，请顺便估计其中心像素坐标 (x, y) 供 touch 工具直接点击。"
+                        ),
+                        image_urls=[f"data:image/jpeg;base64,{b64}"],
+                    )
+                    vision_desc = getattr(vresp, "completion_text", "") or ""
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("see_screen auxiliary vision failed: %s", e)
+
+            summary = (
+                f"已截取后台虚拟屏画面（{w}x{h} 像素，{len(img_bytes)} bytes）。"
+                f"你可以直接用 touch 工具按像素坐标 (0~{w}, 0~{h}) 或 normalized=true (0~1000) 点击画面。"
+            )
+            if vision_desc:
+                summary += f"\n画面观察结论：{vision_desc}"
+            return mcp_types.CallToolResult(
+                content=[
+                    mcp_types.TextContent(type="text", text=summary),
+                    mcp_types.ImageContent(type="image", data=b64, mimeType="image/jpeg"),
+                ]
+            )
+
+        async def _tool_touch(
+            event: AstrMessageEvent,
+            action: str = "tap",
+            x: float | None = None,
+            y: float | None = None,
+            x2: float | None = None,
+            y2: float | None = None,
+            duration_ms: int = 350,
+            key: str = "",
+            normalized: bool = False,
+            wait_sec: float = 1.5,
+        ) -> str:
+            self._agent_status = f"虚拟屏操作: {action} ({x},{y})"
+            self._record_step(f"touch {action}")
+            body: dict[str, Any] = {
+                "action": action,
+                "x": x,
+                "y": y,
+                "x2": x2,
+                "y2": y2,
+                "durationMs": int(duration_ms or 350),
+                "key": key,
+                "normalized": bool(normalized),
+            }
+            res = await self.gw.post("/api/v1/ext/input", body)
+            if res.get("ok") and wait_sec and wait_sec > 0:
+                await asyncio.sleep(min(float(wait_sec), 5.0))
+            return json.dumps(res, ensure_ascii=False)
+
+        async def _tool_nav_template(
+            event: AstrMessageEvent,
+            action: str = "get",
+            tasks_json: str = "",
+            delete_keys: list[str] | None = None,
+        ) -> str:
+            self._agent_status = f"更新 MaaCore 原生导航模板 ({action})..."
+            self._record_step(f"nav_template {action}")
+            act = (action or "get").strip().lower()
+            if act == "get":
+                res = await self.gw.get("/api/v1/overrides/tasks")
+                return json.dumps(res, ensure_ascii=False)[:6000]
+            if act in ("merge", "replace"):
+                parsed = json.loads(tasks_json) if tasks_json else {}
+                if not isinstance(parsed, dict):
+                    return json.dumps({"ok": False, "error": "tasks_json 必须是 JSON 对象"}, ensure_ascii=False)
+                res = await self.gw.post(
+                    "/api/v1/overrides/tasks",
+                    {"mode": act, "enabled": True, "tasks": parsed},
+                )
+                return json.dumps(res, ensure_ascii=False)
+            if act == "delete":
+                res = await self.gw.post(
+                    "/api/v1/overrides/tasks",
+                    {"mode": "merge", "enabled": True, "deleteKeys": list(delete_keys or [])},
+                )
+                return json.dumps(res, ensure_ascii=False)
+            return json.dumps({"ok": False, "error": f"未知 action: {action}（支持 get/merge/replace/delete）"}, ensure_ascii=False)
+
+        async def _tool_asst_diag(event: AstrMessageEvent, lines: int = 800) -> str:
+            self._record_step("asst_diag")
+            res = await self.gw.get("/api/v1/ext/asst_diag", {"lines": int(lines or 800)})
+            return json.dumps(res, ensure_ascii=False)
+
+        ts = ToolSet()
+        ts.add_tool(
+            FunctionTool(
+                name="meow",
+                description=(
+                    "执行 MAA-Meow CLI 命令。支持子命令："
+                    "doctor / status / caps [Type] / "
+                    "run daily|fight|scan|--profile|--tasks-json / "
+                    "raw <MaaTaskType> '<json>' / "
+                    "copilot search|inspect|auto <code_or_path> [--raid] [--times N] [--support] [--ignore-requirements] [--use-sanity-potion] [--nav-task T] [--nav-activity 活动名] [--nav-zone EX页签名] [--stage-code 关代号] / "
+                    "data operbox [--rarity N] [--query 干员名] / data depot [--top N] / "
+                    "logs [--tail N] / profile list|switch / schedule list|enable|disable / resource status|check|update|hot-update / overrides get|merge|delete / game launch|close / stop [--close-game]。"
+                    "对耗时执行类命令务必设 wait=true 等待真实结束并拿到成败与 asst.log 诊断！"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "meow 子命令与参数，例如 'copilot auto prts://112620 --raid' 或 'run scan --operbox'"},
+                        "wait": {"type": "boolean", "description": "是否阻塞等到任务跑完并核验真实成败，默认 false；执行类命令建议 true"},
+                    },
+                    "required": ["command"],
+                },
+                handler=_tool_meow,
+                execution_timeout=2100.0,
+            )
+        )
+        ts.add_tool(
+            FunctionTool(
+                name="copilot_match",
+                description="一键搜索指定关卡的 PRTS 作业、下载落盘并结合当前干员箱精确打分排序，返回每份作业的缺口干员、练度差距、是否需助战与本地路径。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "stage": {"type": "string", "description": "关卡代号，如 UR-EX-8、12-17"},
+                        "raid": {"type": "boolean", "description": "是否筛选突袭作业，默认 false"},
+                        "limit": {"type": "number", "description": "拉取评测的候选作业数量，默认 10"},
+                    },
+                    "required": ["stage"],
+                },
+                handler=_tool_copilot_match,
+                execution_timeout=120.0,
+            )
+        )
+        ts.add_tool(
+            FunctionTool(
+                name="see_screen",
+                description="抓取手机 MAA 后台虚拟屏实时游戏画面并进行视觉观察。出错排障或确认当前卡在哪个界面时立即调用！",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "希望重点观察画面的什么信息"},
+                    },
+                },
+                handler=_tool_see_screen,
+                execution_timeout=90.0,
+            )
+        )
+        ts.add_tool(
+            FunctionTool(
+                name="nav_template",
+                description=(
+                    "读写并热重载 MaaCore 原生导航模板（overrides/resource/tasks/tasks.json，自动启用 tasksOverrideEnabled 并热重载）。"
+                    "息屏黑屏状态下 100% 原生运行！可为任意新活动/EX 关写入 OcrDetect / ClickSelf / ClickRect / Swipe 导航节点，再用 copilot auto --nav-task 执行。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "get（查看）/ merge（合并写入并热重载）/ replace / delete"},
+                        "tasks_json": {"type": "string", "description": "标准 MaaCore 任务覆盖 JSON 对象字符串（action=merge/replace 时提供）"},
+                        "delete_keys": {"type": "array", "items": {"type": "string"}, "description": "要删除的任务节点名列表（action=delete 时提供）"},
+                    },
+                    "required": ["action"],
+                },
+                handler=_tool_nav_template,
+                execution_timeout=30.0,
+            )
+        )
+        ts.add_tool(
+            FunctionTool(
+                name="touch",
+                description=(
+                    "通过 MAA-Meow 原生 RemoteService（InputControlUtils）直接操作后台虚拟屏，息屏黑屏也可用且绝不碰用户主屏。"
+                    "日常进关请优先用 MaaCore 原生导航模板（--nav-activity/--nav-zone 或 nav_template），仅在探明新活动页签文案或关闭意外弹窗时使用 touch 兜底。"
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "description": "动作类型：tap（点击）/ swipe（滑动）/ key（按键，如 BACK）"},
+                        "x": {"type": "number", "description": "起点 X 坐标（默认 0~1280 像素；若 normalized=true 则为 0~1000 比例）"},
+                        "y": {"type": "number", "description": "起点 Y 坐标（默认 0~720 像素；若 normalized=true 则为 0~1000 比例）"},
+                        "x2": {"type": "number", "description": "swipe 终点 X 坐标"},
+                        "y2": {"type": "number", "description": "swipe 终点 Y 坐标"},
+                        "duration_ms": {"type": "number", "description": "swipe 滑动时长毫秒，默认 350"},
+                        "key": {"type": "string", "description": "action=key 时的键名，如 BACK"},
+                        "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标，默认 false（直接用 1280x720 像素）"},
+                        "wait_sec": {"type": "number", "description": "操作后等待界面过渡秒数，默认 1.5"},
+                    },
+                    "required": ["action"],
+                },
+                handler=_tool_touch,
+                execution_timeout=30.0,
+            )
+        )
+        ts.add_tool(
+            FunctionTool(
+                name="asst_diag",
+                description="提取 MAA 底层 asst.log 最近一次任务链的深层错误日志（TaskChainError / noStageTemplate / stageSwipeCount / 连续识别失败目标）。",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "lines": {"type": "number", "description": "读取尾部行数，默认 800"},
+                    },
+                },
+                handler=_tool_asst_diag,
+                execution_timeout=30.0,
+            )
+        )
+        return ts
+
+    # ------------------------------------------------------------ 启动后台自主 MAA Sub-Agent
+    def _cancel_agent(self) -> None:
+        if self._agent_task and not self._agent_task.done():
+            self._agent_task.cancel()
+        self._agent_task = None
+        self._agent_status = ""
+
+    async def _run_autonomous_agent(self, event: AstrMessageEvent, goal: str, force: bool) -> None:
+        origin = event.unified_msg_origin
+        self._agent_steps = []
+        self._agent_status = f"初始化自主代理：{goal[:40]}"
+
+        try:
+            if force:
+                await self.gw.post("/api/v1/stop", {"closeGame": False})
+                await asyncio.sleep(1.0)
+
+            provider_id = await self.context.get_current_chat_provider_id(origin)
+            toolset = self._build_subagent_toolset(origin, provider_id)
+
+            resp = await self.context.tool_loop_agent(
+                event=event,
+                chat_provider_id=provider_id,
+                prompt=(
+                    f"用户目标：{goal}\n\n"
+                    "请全程在后台静默规划并完整执行，遇错自行截屏查日志排障。"
+                    "全部完成后只输出极简中文内部结果要点（供主聊天 LLM 转述用户），不要写流水账。"
+                ),
+                system_prompt=MAA_SUBAGENT_SYSTEM_PROMPT,
+                tools=toolset,
+                max_steps=28,
+                tool_call_timeout=2100,
+            )
+            final_text = (getattr(resp, "completion_text", "") or "").strip()
+            if not final_text:
+                final_text = "后台 MAA 任务已执行完毕。"
+
+            # 统一交由主会话 LLM 精简总结回复，插件自身绝不直发任何文本或截图到聊天
+            is_err = any(k in final_text for k in ("失败", "未能", "阻塞", "理智不足", "未解锁", "出错"))
+            await self._handoff_to_main_llm(
+                event,
+                task_name=goal,
+                internal_result=final_text,
+                is_error=is_err,
+                tool_name="maa_agent",
+                task_finished=True,
+            )
+        except asyncio.CancelledError:
+            logger.info("maa autonomous agent cancelled: %s", goal)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("maa autonomous agent failed")
+            await self._handoff_to_main_llm(
+                event,
+                task_name=goal,
+                internal_result=f"后台执行出现内部异常（{type(e).__name__}: {e}），任务未完成。",
+                is_error=True,
+                tool_name="maa_agent",
+                task_finished=True,
+            )
+        finally:
+            if self._agent_task is asyncio.current_task():
+                self._agent_status = ""
+
+    # ------------------------------------------------------------ 暴露给主 Agent（小赤羽）的极简高层工具
+    @filter.llm_tool(name="maa_agent")
+    async def tool_maa_agent(
+        self,
+        event: AstrMessageEvent,
+        goal: str,
+        force: bool = False,
+    ) -> str:
+        """【MAA 明日方舟总控入口】将用户的任何明日方舟自动化需求全权委派给独立的后台自主 MAA 代理静默执行。
+        无论是清日常、抄作业（普通/突袭）、查干员/仓库并按缺口刷图、公招计算、定时管理，还是排查报错并自动修复重跑，
+        全部直接调用这一个工具，把用户完整目标原话传给 goal 即可！
+        后台代理全程静默执行，完成后会再唤醒你由你精简总结必要结果告诉用户。
+        注意：本工具返回值仅供你内部参考，请用自己自然简短的话回复用户，切勿转发插件原文或内部状态。
+
+        Args:
+            goal(string): 用户的完整需求描述，尽量保留所有细节（关卡、普通/突袭、次数、是否允许吃理智药、神秘代码、客户端等）。
+            force(boolean): 若当前已有 MAA 代理在执行，是否中断旧任务改跑新目标，默认 false。
+        """
+        if not self._is_admin(event):
+            return self._deny_msg(event)
+        goal = (goal or "").strip()
+        if not goal:
+            return "缺少具体目标，请先向用户确认需要 MAA 执行什么任务。"
+        if self._agent_task and not self._agent_task.done() and not force:
+            return (
+                f"后台已有 MAA 任务运行中（{self._agent_status}）。"
+                "如需中断改跑新任务，请传 force=true 或先调用 maa_stop。"
+            )
+        if force:
+            self._cancel_agent()
+        self._agent_task = asyncio.create_task(self._run_autonomous_agent(event, goal, force=bool(force)))
+        return f"已在后台静默启动 MAA 任务：「{goal}」。完成后会自动唤醒你总结必要结果。"
+
+    @filter.llm_tool(name="maa_status")
+    async def tool_status(self, event: AstrMessageEvent) -> str:
+        """快速查看后台 MAA 自主代理当前进度与 MAA-Meow 运行状态（仅供你内部参考，请只提炼必要信息自然回答用户，不要粘贴原始状态文本）。"""
+        if not self._is_admin(event):
+            return self._deny_msg(event)
+        return _fmt_status(await self.gw.get("/api/v1/status"), self._agent_status, self._agent_steps)
+
+    @filter.llm_tool(name="maa_screenshot")
+    async def tool_screenshot(self, event: AstrMessageEvent) -> str:
+        """立即抓取手机 MAA 后台虚拟屏当前游戏画面（仅发纯图给用户，插件不发任何文字，由你简短说明即可）。"""
+        if not self._is_admin(event):
+            return self._deny_msg(event)
+        img_bytes, err = await self.gw.get_bytes("/api/v1/screenshot")
+        if not img_bytes:
+            return f"截屏失败（内部原因：{err}），请简短告知用户当前拿不到画面。"
+        if not await self._send_image_only(event.unified_msg_origin, img_bytes):
+            return "截图已获取，但发送失败，请告知用户未能返图。"
+        return "已向用户发出当前画面截图（纯图无文字）。"
+
+    @filter.llm_tool(name="maa_stop")
+    async def tool_stop(self, event: AstrMessageEvent, close_game: bool = False) -> str:
+        """立即停止后台 MAA 自主代理与手机上正在运行的 MAA 任务（仅供你内部参考，请简短自然告知用户）。
+
+        Args:
+            close_game(boolean): 停止后是否同时关闭后台虚拟屏游戏，默认 false。
+        """
+        if not self._is_admin(event):
+            return self._deny_msg(event)
+        self._cancel_agent()
+        res = await self.gw.post("/api/v1/stop", {"closeGame": bool(close_game)})
+        if not res.get("ok"):
+            return f"停止失败（内部原因：{res.get('error') or res}）。"
+        return "已停止 MAA 后台任务" + ("并关闭游戏。" if close_game else "。")
+
+    # ------------------------------------------------------------ 快捷斜杠命令（均不直发插件文本，统一交由主 LLM 总结）
+    @filter.command("maa")
+    async def cmd_maa(self, event: AstrMessageEvent):
+        raw_full = (getattr(getattr(event, "message_obj", None), "message_str", "") or event.message_str or "").strip()
+        raw_msg = (event.message_str or "").strip()
+        goal = re.sub(r"^/?maa\s*", "", raw_msg, count=1, flags=re.IGNORECASE).strip()
+        # 防止群聊「@小赤羽 maa 呢 / maa 好了吗 / maa 怎么样」被裸命令误劫持成后台任务：
+        # 仅当以明确 `/maa <明确动作>` 触发时才作为快捷命令；疑问/闲聊/无斜杠一律放行给主 LLM 自主决定调什么工具！
+        casual_queries = ("呢", "吗", "呀", "啊", "怎么样", "好了吗", "好了没", "在干嘛", "在干啥", "干嘛呢", "干啥呢", "进度", "状态")
+        if (not raw_full.startswith("/")) or (not goal) or goal.rstrip("？?！!。.") in casual_queries or goal.endswith(("吗", "呢", "？", "?")):
+            return
+        event.stop_event()
+        if not self._is_admin(event):
+            await self._handoff_to_main_llm(
+                event, task_name="MAA 权限校验", internal_result=self._deny_msg(event), is_error=True, tool_name="maa_agent"
+            )
+            return
+        msg = await self.tool_maa_agent(event, goal=goal)
+        await self._handoff_to_main_llm(event, task_name=f"启动 {goal}", internal_result=msg, tool_name="maa_agent")
+
+    @filter.command("maa自检")
+    async def cmd_doctor(self, event: AstrMessageEvent):
+        event.stop_event()
+        res = self._deny_msg(event) if not self._is_admin(event) else _fmt_doctor(await self.gw.get("/api/v1/doctor"))
+        await self._handoff_to_main_llm(event, task_name="MAA 自检", internal_result=res, tool_name="maa_status")
+
+    @filter.command("maa状态")
+    async def cmd_status(self, event: AstrMessageEvent):
+        event.stop_event()
+        res = (
+            self._deny_msg(event)
+            if not self._is_admin(event)
+            else _fmt_status(await self.gw.get("/api/v1/status"), self._agent_status, self._agent_steps)
+        )
+        await self._handoff_to_main_llm(event, task_name="MAA 状态查询", internal_result=res, tool_name="maa_status")
+
+    @filter.command("maa截图")
+    async def cmd_screenshot(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._is_admin(event):
+            await self._handoff_to_main_llm(
+                event, task_name="MAA 截图权限", internal_result=self._deny_msg(event), is_error=True, tool_name="maa_screenshot"
+            )
+            return
+        img_bytes, err = await self.gw.get_bytes("/api/v1/screenshot")
+        if not img_bytes:
+            await self._handoff_to_main_llm(
+                event, task_name="MAA 截图", internal_result=f"截图失败：{err}", is_error=True, tool_name="maa_screenshot"
+            )
+            return
+        if not await self._send_image_only(event.unified_msg_origin, img_bytes):
+            await self._handoff_to_main_llm(
+                event, task_name="MAA 截图", internal_result="截图已获取，但发送失败。", is_error=True, tool_name="maa_screenshot"
+            )
+
+    @filter.command("maa停止")
+    async def cmd_stop(self, event: AstrMessageEvent):
+        event.stop_event()
+        res = self._deny_msg(event) if not self._is_admin(event) else await self.tool_stop(event, close_game=False)
+        await self._handoff_to_main_llm(event, task_name="停止 MAA 任务", internal_result=res, tool_name="maa_stop")
+
+    @filter.command("maa能力")
+    async def cmd_caps(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._is_admin(event):
+            await self._handoff_to_main_llm(
+                event, task_name="MAA 能力查询", internal_result=self._deny_msg(event), is_error=True, tool_name="maa_status"
+            )
+            return
+        res = await self._exec_meow_cli("caps")
+        await self._handoff_to_main_llm(
+            event,
+            task_name="MAA 能力查询",
+            internal_result=json.dumps(res, ensure_ascii=False)[:3500],
+            tool_name="maa_status",
+        )
+
+    async def terminate(self):
+        self._cancel_agent()
+        await self.gw.aclose()
