@@ -1,4 +1,4 @@
-"""MAA 自主操控插件（v5.3.3 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
+"""MAA 自主操控插件（v5.4.0 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
 
 核心架构：
   1. 对主 Agent（小赤羽）暴露极简高层委派工具 `maa_agent(goal)`（加 `maa_status` / `maa_stop` / `maa_screenshot`）。
@@ -6,7 +6,7 @@
      - `meow(command, wait=False)`、`copilot_match`、`see_screen`、`nav_template`、`touch`、`asst_diag`。
   3. 严格静默输出原则：
      - 插件自身与后台子代理一律不向聊天直接发送任何文本、进度或原始日志；
-     - 任务结束后优先通过 AstrBot 原生 `context.agent.run_turn(..., send_to_user=True)`（或兜底 `wake_main_agent(..., source="plugin")`）将内部结果交还主会话 LLM，由主 LLM 按自身人设与对话上下文做极简总结并自动投递到聊天，既 0 污染群聊记录又确保 100% 触发回复。
+     - 实际操作结束后，插件向原会话发送一次已核验的游戏截图。文字结果交给主会话 LLM 总结。
 """
 from __future__ import annotations
 
@@ -36,6 +36,19 @@ from astrbot.core.message.message_event_result import MessageChain
 
 BRIDGE = os.environ.get("MAA_BRIDGE", "http://127.0.0.1:39001").rstrip("/")
 DEFAULT_CLIENT = os.environ.get("MAA_CLIENT", "Bilibili")
+WAIT_SECONDS = 4 * 60 * 60
+MAX_WAIT_SECONDS = 6 * 60 * 60
+# AstrBot applies a separate deadline to the entire tool, including gateway calls.
+TOOL_TIMEOUT_SECONDS = MAX_WAIT_SECONDS + 15 * 60
+RECEIPT_HEADER = "[后台 MAA 任务回执（系统内部消息）]"
+
+
+def _is_receipt(event: AstrMessageEvent) -> bool:
+    """Identify synthetic summary turns, including status requests."""
+    return getattr(event, "source", None) == "plugin" and str(
+        getattr(event, "message_str", "")
+    ).lstrip().startswith(RECEIPT_HEADER)
+
 
 MAA_SUBAGENT_SYSTEM_PROMPT = f"""你是专精《明日方舟》与 MAA-Meow CLI 的自主后台执行代理（MAA Autonomous Agent）。
 你的使命：接收用户目标后，**独立、完整、自主地完成全部步骤与出错排障**，最后输出一份简洁清晰的总结汇报给用户。
@@ -43,6 +56,8 @@ MAA_SUBAGENT_SYSTEM_PROMPT = f"""你是专精《明日方舟》与 MAA-Meow CLI 
 ## 核心工作原则
 1. **自主闭环，绝不半途而废**：
    - 你运行在后台独立协程里，支持 `wait=true` 阻塞等待任务跑完再走下一步。
+   - 普通材料连刷优先用 AUTO（series=0），除非用户指定单次或关卡不支持。不要为了查询进度中断或重开作战。
+   - 若返回 inProgress=true，手机仍在执行，只能用 `meow("wait --timeout 3600")` 接着等，不要重发任务、追加用药或判定失败。若状态未知，先只读核实，不要重跑。
    - 如果需要前置条件（例如抄作业前发现干员箱未同步），**直接执行 `meow("run scan --operbox", wait=true)` 跑完，再紧接着调 `copilot_match` 筛作业、再紧接着 `meow("copilot auto ...", wait=true)` 开打**，绝不要在干员识别完就停手让用户催！
    - 不确定某个任务有什么参数字段时，自己先调 `meow("caps")` 或 `meow("caps Fight")` 查——上游 MAA-Meow 更新加的任何新任务/新字段你都能动态发现。
    - 需要先判断剿灭代理卡和开放活动时，先跑 `run daily --no-fight`，再核实目标关卡。指定刷图优先使用 `run fight --stage 关卡代码 --times 次数`。空关卡代表当前/上次，绝不能用它代替指定关卡；开打前确认没有误选剿灭。
@@ -60,7 +75,7 @@ MAA_SUBAGENT_SYSTEM_PROMPT = f"""你是专精《明日方舟》与 MAA-Meow CLI 
      - 先用 `see_screen` 看清当前画面（`1280x720`）里的活动名/页签文字，**优先把准确的中文页签词填进 `--nav-zone` 或 `nav_template` 重新走 MaaCore 原生导航模板**；
      - 遇到突发弹窗或结算界面卡住时，也可用 `touch` 工具点屏（底层已升级为 MAA-Meow 原生 `RemoteService` 触控，息屏可用），确认画面已到目标选关页后再加 `--no-wakeup` 启动 `copilot auto`。
 3. **出错必须自己排障并自愈，不要直接把报错甩给用户**：
-   - 只要 `meow(..., wait=true)` 返回 `ok=false`、`stalled=true` 或 `asst_diag` 出现错误，**立刻调用 `see_screen` 亲眼查看当前虚拟屏画面**，结合 `asst_diag` 诊断根因：
+   - 仅在已确认手机任务失败或确实卡住时，调用 `see_screen` 查看虚拟屏画面并结合 `asst_diag` 排障。等待到期、连接中断和仍在运行时禁止重开：
      - **卡在主页/弹窗/没进活动页**：用 `touch` 关弹窗或手动点进目标选关页，再带 `--no-wakeup` 重跑 `copilot auto`。
      - **编队失败 / 缺 1 名干员 / 练度略低被拦**：依次尝试加 `--support`（开助战）、加 `--ignore-requirements`（放宽练度要求），或直接换 `copilot_match` 候选清单里的**下一份高分作业**重打！
      - **战斗翻车 / 代理失败 / 漏怪**：直接换候选清单里的**下一份高分作业**重打！
@@ -384,6 +399,53 @@ def _fmt_doctor(d: dict[str, Any]) -> str:
     )
 
 
+def _fight_summary(logs: list[dict[str, Any]], running: bool) -> str:
+    """Pair action ranges with actual drop records, including tenfold proxy runs."""
+    pending = None
+    completed = 0
+    last_drop = ""
+    sanity = ""
+    supplies = []
+    for entry in logs:
+        content = str(entry.get("content") or "")
+        start = re.search(r"已开始行动\s*(\d+)(?:\s*[~～-]\s*(\d+))?", content)
+        if start:
+            first, end = int(start[1]), int(start[2] or start[1])
+            pending = (first, end)
+            match = re.search(r"理智[：:]\s*(\d+\s*/\s*\d+)", content)
+            sanity = f"最近开战前理智 {match[1]}" if match else ""
+        elif "掉落统计" in content:
+            last_drop = content
+            if pending:
+                completed = pending[1]
+                pending = None
+        elif "已使用" in content and ("理智药" in content or "源石" in content):
+            supplies.append(content.strip()[:100])
+        if entry.get("kind") == "SUMMARY" or "任务已全部完成" in content:
+            match = re.search(r"理智[：:]\s*(\d+\s*/\s*\d+)", content)
+            if match:
+                sanity = f"结算理智 {match[1]}"
+    parts = []
+    if last_drop:
+        stage = last_drop.partition("掉落统计")[0].strip()
+        if stage:
+            parts.append(f"关卡 {stage}")
+        if completed:
+            parts.append(f"已结算 {completed} 次")
+        # Values before the parentheses are cumulative. 当前次数 is per batch.
+        totals = re.findall(r"^([^\n:：]+?)\s*[:：]\s*(\d+)", last_drop, re.MULTILINE)
+        drops = [f"{name.strip()}×{qty}" for name, qty in totals if name.strip() != "当前次数"]
+        if drops:
+            parts.append("累计掉落 " + "、".join(drops[:12]))
+    if pending:
+        label = str(pending[0]) if pending[0] == pending[1] else f"{pending[0]}~{pending[1]}"
+        parts.append(f"第 {label} 次" + ("进行中" if running else "未见掉落结算"))
+    if sanity:
+        parts.append(sanity)
+    parts.extend(supplies[-4:])
+    return "；".join(parts)
+
+
 def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[str] | None = None) -> str:
     if not d.get("ok"):
         return f"MAA-Meow CLI 服务不可用：{d.get('error', '未知错误')}"
@@ -406,6 +468,9 @@ def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[st
         lines.append(f"虚拟屏：displayId={vd} ({d.get('backgroundDisplayPackage') or ''})")
     logs = d.get("recentLogs") or []
     if logs:
+        progress = _fight_summary(logs, running)
+        if progress:
+            lines.append(progress)
         tail = []
         for entry in logs[-4:]:
             stamp = entry.get("timestampMillis")
@@ -425,7 +490,7 @@ def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[st
     "astrbot_plugin_maa_llm",
     "MAA 自主操控代理",
     "CLI 驱动的自主 MAA 子代理：全程后台静默闭环执行，结束后统一交由主 LLM 精简总结必要信息，插件绝不直发聊天文本",
-    "5.3.3",
+    "5.4.0",
     "agent",
 )
 class MaaLlm(Star):
@@ -435,9 +500,14 @@ class MaaLlm(Star):
         self._agent_task: asyncio.Task[Any] | None = None
         self._agent_status: str = ""
         self._agent_steps: list[str] = []
+        self._pending_log_id: int | None = None
+        self._pending_nodes: set[str] = set()
+        self._last_outcome: dict[str, Any] | None = None
+        self._operated = False
         self._cron_owners: dict[tuple[str, str], str] = {}
         self._cron_turns: WeakKeyDictionary[AstrMessageEvent, tuple[str, str, str]] = WeakKeyDictionary()
         self._cron_lock = asyncio.Lock()
+        self._dispatch_failures: dict[tuple[str, str], str] = {}
 
     async def initialize(self) -> None:
         """Load pending job owners before the scheduler starts or after a plugin reload."""
@@ -481,6 +551,21 @@ class MaaLlm(Star):
             owner = self._cron_owners.get(key)
             if owner:
                 self._cron_turns[event] = (*key, owner)
+
+    @filter.on_agent_done()
+    async def record_failed_dispatch(self, event: AstrMessageEvent, run_context, response) -> None:
+        """Keep a failed preflight visible on explicit status queries without replaying it."""
+        if getattr(event, "source", None) != "cron" or getattr(run_context, "run_end_reason", None) != "error":
+            return
+        binding = self._cron_turns.get(event)
+        if not binding or event.get_extra("_maa_dispatch") != "checked":
+            return
+        origin, job_id, owner = binding
+        detail = "（502）" if "502" in str(getattr(run_context, "run_error", "")) else ""
+        self._dispatch_failures[(origin, owner)] = (
+            f"{time.strftime('%m-%d %H:%M')} 的定时唤醒查询状态后模型异常退出{detail}，未提交 MAA 操作。"
+        )
+        logger.warning("MAA scheduled turn ended after status without dispatch: job=%s", job_id)
 
     # ------------------------------------------------------------ 权限控制
     def _is_admin(self, event: AstrMessageEvent) -> bool:
@@ -550,7 +635,7 @@ class MaaLlm(Star):
             self._agent_steps = self._agent_steps[-20:]
 
     async def _send_image_only(self, origin: str, image_bytes: bytes | None) -> bool:
-        """仅在用户显式请求查看画面时发送纯图片，绝不发送任何插件文本。"""
+        """向原会话发送纯图片，不发送插件文本。"""
         if not image_bytes:
             return False
         try:
@@ -559,6 +644,72 @@ class MaaLlm(Star):
         except Exception:  # noqa: BLE001
             logger.exception("maa send_image_only failed")
             return False
+
+    async def _send_final_screen(self, event: AstrMessageEvent) -> str:
+        """Send one final game image even if the subsequent model turn fails."""
+        origin = event.unified_msg_origin
+        if not self._is_admin(event):
+            return "未能核实权限，未返图。"
+        try:
+            owner = event.get_sender_id()
+            admins = self.context.get_config(umo=origin).get("admins_id", [])
+            if not owner or not isinstance(admins, (list, tuple, set)) or owner not in admins:
+                return "未能核实原发起人的管理员权限，未返图。"
+            doctor = await self.gw.get("/api/v1/doctor")
+            status = await self.gw.get("/api/v1/status")
+            package = status.get("backgroundDisplayPackage")
+            display = status.get("backgroundDisplayId")
+            client = (doctor.get("installedClients") or {}).get(status.get("clientType")) or {}
+            if (
+                not doctor.get("ok")
+                or not status.get("ok")
+                or status.get("running") is not False
+                or status.get("runMode") != "BACKGROUND"
+                or int(display or 0) <= 0
+                or not package
+                or not client.get("installed")
+                or package != client.get("packageName")
+            ):
+                return "未能确认任务已结束且虚拟屏是方舟，未返图。"
+            data, _ = await self.gw.get_bytes("/api/v1/screenshot")
+            if not data or not data.startswith((b"\xff\xd8", b"\x89PNG\r\n\x1a\n")):
+                return "无法取得游戏截图，未返图。"
+            current = await self.gw.get("/api/v1/status")
+            if (
+                not current.get("ok")
+                or current.get("running") is not False
+                or current.get("runMode") != "BACKGROUND"
+                or current.get("backgroundDisplayId") != display
+                or current.get("backgroundDisplayPackage") != package
+                or current.get("activeProfileId") != status.get("activeProfileId")
+                or event.unified_msg_origin != origin
+                or event.get_sender_id() != owner
+                or not self._is_admin(event)
+            ):
+                return "抓图期间画面来源或任务状态改变，未返图。"
+            if await self._send_image_only(origin, data):
+                return "已向原会话发送本轮结束截图。"
+            return "截图发送失败。"
+        except Exception:
+            logger.exception("MAA final screenshot failed")
+            return "无法核实结束截图，未返图。"
+
+    async def _status_text(self) -> str:
+        """Read progress without waiting for the background agent or touching the game."""
+        try:
+            status = await asyncio.wait_for(self.gw.get("/api/v1/status"), timeout=10)
+        except asyncio.TimeoutError:
+            return "状态查询超时，暂时无法确认执行情况。没有停止或重开任务。"
+        if status.get("ok") and status.get("recentLogs"):
+            try:
+                history = await asyncio.wait_for(self.gw.get("/api/v1/logs", {"tail": 2000}), timeout=5)
+                rows = history.get("logs") or []
+                # Do not mix snapshots from two different jobs.
+                if history.get("ok") and rows and rows[-1].get("id") == status["recentLogs"][-1].get("id"):
+                    status = {**status, "recentLogs": rows}
+            except asyncio.TimeoutError:
+                pass
+        return _fmt_status(status, self._agent_status, self._agent_steps)
 
     async def _handoff_to_main_llm(
         self,
@@ -570,6 +721,7 @@ class MaaLlm(Star):
         tool_name: str = "maa_agent",
         image_bytes: bytes | None = None,
         task_finished: bool = False,
+        screenshot_result: str = "",
     ) -> None:
         """将插件/后台任务内部结果交由主会话 LLM 精简总结回复用户，插件自身绝不向聊天直发文本。
 
@@ -587,19 +739,27 @@ class MaaLlm(Star):
         clean_result = (internal_result or "").strip() or ("任务执行异常" if is_error else "任务已完成")
 
         instructions = "请勿再调用 maa_agent 或任何 MAA 工具，也不要创建定时任务。"
+        state_label = "未完成/异常" if is_error else "已处理"
+        if task_name == "MAA 状态查询":
+            state_label = "只读查询"
+            instructions += (
+                "仅用文字回复用户查询的实时进度，区分已结算和正在打的次数、开战前读数和最终理智。"
+                "有累计掉落时给出目标材料数量。禁止把启动或等待说成已完成，禁止发图。"
+            )
         if task_finished and role == "admin":
             instructions = (
                 "请勿再调用 maa_agent 或 maa_stop。可调用 maa_status 核实结果。"
-                "若原委托或已确认的托管偏好要求返图，调用一次 maa_screenshot，失败时如实说明。"
+                f"返图处理：{screenshot_result or '本轮无可核实的游戏操作，无需自动返图。'}"
+                "不要再调用 maa_screenshot 或另发图片。返图失败请如实说明。"
                 "只有原委托明确授权自动接力时，才按 maa-sanity-scheduler 规则核对最新状态、"
                 "用 future_task 先查重再续约，确认创建成功后再报时间。"
                 "本轮身份已通过 MAA 校验，不要仅因唤醒昵称为 System 就改成提醒。"
                 "遇到权限、连接等阻塞，用户已暂停或无法确认下次时间时不要续约。"
             )
         handoff_prompt = (
-            f"[后台 MAA 任务回执（系统内部消息）]\n{instructions}\n"
+            f"{RECEIPT_HEADER}\n{instructions}\n"
             f"任务：{task_name}\n"
-            f"状态：{'未完成/异常' if is_error else '已完成'}\n"
+            f"状态：{state_label}\n"
             f"内部结果：\n{clean_result[:2500]}\n\n"
             "请用你平时和用户聊天的自然语气，用 1~3 句话简短告诉用户结果。\n"
             "严格要求：只保留对用户必要的信息（完成了什么 / 成没成 / 若未成写清唯一原因或需用户决定什么）；"
@@ -633,7 +793,7 @@ class MaaLlm(Star):
                 turn_res = await run.result()
                 status_val = str(getattr(getattr(turn_res, "status", None), "value", getattr(turn_res, "status", "")))
                 reply_text = (getattr(turn_res, "text", "") or "").strip()
-                if status_val.lower() not in ("failed", "cancelled") and reply_text:
+                if status_val.lower() not in ("failed", "cancelled", "error") and reply_text:
                     logger.info(
                         "maa handoff via context.agent.run_turn succeeded: umo=%s status=%s reply_len=%d",
                         origin,
@@ -709,31 +869,82 @@ class MaaLlm(Star):
         res = await self.gw.get("/api/v1/logs", {"tail": 1})
         return int(res.get("lastId") or 0) if res.get("ok") else 0
 
+    async def _start_chain(self, path: str, body: dict[str, Any], wait: bool) -> dict[str, Any]:
+        """Keep the original cursor for later waits, including after a provider error."""
+        if self._pending_log_id is not None:
+            status = await self.gw.get("/api/v1/status")
+            if not status.get("ok") or status.get("running") is not False:
+                return {
+                    "ok": False,
+                    "inProgress": True,
+                    "hint": "已有任务未确认结束。只允许继续 wait，不要重复提交。",
+                }
+        since_id = await self._last_log_id()
+        start = await self.gw.post(path, body)
+        if not start.get("ok") or start.get("started") is False:
+            return start
+        self._pending_log_id = since_id
+        self._pending_nodes.clear()
+        self._last_outcome = None
+        self._operated = True
+        if not wait:
+            return start
+        return {"start": start, **await self._wait_for_completion(since_id)}
+
     async def _wait_for_completion(
         self,
         since_log_id: int,
-        timeout_sec: float = 1800.0,
+        timeout_sec: float = WAIT_SECONDS,
         stall_sec: float = 210.0,
+        *,
+        attached: bool = False,
     ) -> dict[str, Any]:
-        started = time.time()
+        started = time.monotonic()
+        deadline = started + timeout_sec
         saw_running = False
         idle_ticks = 0
-        final_state = "IDLE"
+        final_state = "UNKNOWN"
         last_seen_log_id = since_log_id
         last_progress_ts = started
         last_diag_check_ts = started
+        last_contact = started
         stalled = False
         stall_reason = ""
         diag: dict[str, Any] = {}
+        recent_logs = []
 
-        while time.time() - started < timeout_sec:
-            await asyncio.sleep(4)
-            now = time.time()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "ok": False,
+                    "timedOut": True,
+                    "stalled": False,
+                    "inProgress": saw_running and final_state != "UNKNOWN",
+                    "finalState": final_state,
+                    "progress": _fight_summary(recent_logs, saw_running),
+                    "hint": "仅本次等待到期，未停止任务。请用 wait --timeout 3600 继续等待，禁止重开或追加用药。",
+                }
+            await asyncio.sleep(min(4, remaining))
             st = await self.gw.get("/api/v1/status")
-            if not st.get("ok"):
+            now = time.monotonic()
+            if not st.get("ok") or not isinstance(st.get("running"), bool):
+                final_state = "UNKNOWN"
+                idle_ticks = 0
+                if now - last_contact >= stall_sec:
+                    return {
+                        "ok": False,
+                        "stalled": False,
+                        "finalState": "UNKNOWN",
+                        "errors": ["网关持续不可达，无法确认任务是否结束。未停止手机任务。"],
+                        "hint": "仅检查连接或继续 wait，禁止重开、追加用药或报告已完成。",
+                    }
                 continue
+            if final_state == "UNKNOWN":
+                last_progress_ts = now
+            last_contact = now
             running = bool(st.get("running"))
-            final_state = str(st.get("state") or "IDLE")
+            final_state = str(st.get("state") or ("RUNNING" if running else "IDLE"))
             recent_logs = st.get("recentLogs") or []
             if recent_logs:
                 newest_id = int(recent_logs[-1].get("id") or 0)
@@ -743,8 +954,39 @@ class MaaLlm(Star):
             if running:
                 saw_running = True
                 idle_ticks = 0
-                # 卡死看门狗：每 18 秒抽查一次 asst_diag，第一时间识破“无导航模板原地滑屏死循环”
-                if now - last_diag_check_ts >= 18.0:
+                # A different CLI submission can replace a running job outside
+                # AstrBot. Do not stop it or return its screen to the old caller.
+                if self._pending_log_id == since_log_id:
+                    nodes = {t["nodeId"] for t in st.get("tasks") or [] if t.get("nodeId")}
+                    if nodes and self._pending_nodes and nodes.isdisjoint(self._pending_nodes):
+                        self._pending_log_id = None
+                        self._operated = False
+                        self._last_outcome = {
+                            "ok": False,
+                            "stalled": False,
+                            "finalState": "REPLACED",
+                            "errors": ["手机已切换至其他任务，本轮无法确认结算。"],
+                            "hint": "不要停止、重开、截图或追加用药，直接说明任务已被替换。",
+                        }
+                        return self._last_outcome
+                    self._pending_nodes.update(nodes)
+                if now >= deadline:
+                    continue
+                # A battle may have no log until settlement. Navigation diagnostics
+                # from before the battle must not stop a healthy proxy run.
+                last_action = next(
+                    (
+                        x.get("content", "")
+                        for x in reversed(recent_logs)
+                        if "已开始行动" in str(x.get("content")) or "掉落统计" in str(x.get("content"))
+                    ),
+                    "",
+                )
+                active_fight = "已开始行动" in last_action and any(
+                    t.get("taskChain") == "Fight" and t.get("status") == "IN_PROGRESS"
+                    for t in st.get("tasks") or []
+                )
+                if not active_fight and now - last_diag_check_ts >= 18.0:
                     last_diag_check_ts = now
                     cur_diag = await self.gw.get("/api/v1/ext/asst_diag", {"lines": 800})
                     if cur_diag.get("ok"):
@@ -758,31 +1000,30 @@ class MaaLlm(Star):
                                 + (f"（{no_tpl}）" if no_tpl else "")
                                 + "，疑似停在主界面或非目标活动选关页"
                             )
-                            await self.gw.post("/api/v1/stop", {"closeGame": False})
+                            if self._pending_log_id == since_log_id:
+                                await self.gw.post("/api/v1/stop", {"closeGame": False})
                             break
-                # 通用无进展看门狗：超过 stall_sec 毫无新日志
-                if now - last_progress_ts >= stall_sec:
+                idle_limit = max(stall_sec, 1800) if active_fight else stall_sec
+                if now - last_progress_ts >= idle_limit:
                     stalled = True
                     stall_reason = f"连续 {int(now - last_progress_ts)} 秒无任何新进展日志"
-                    await self.gw.post("/api/v1/stop", {"closeGame": False})
+                    if self._pending_log_id == since_log_id:
+                        await self.gw.post("/api/v1/stop", {"closeGame": False})
                     break
                 continue
             idle_ticks += 1
-            if saw_running or (now - started >= 12.0 and idle_ticks >= 2):
+            if (
+                (attached and (self._pending_log_id is None or last_seen_log_id > since_log_id))
+                or saw_running
+                or (now - started >= 12.0 and idle_ticks >= 2)
+            ):
                 break
-        else:
-            return {
-                "ok": False,
-                "timedOut": True,
-                "stalled": True,
-                "finalState": final_state,
-                "errors": ["等待任务超时"],
-                "hint": "任务超时，请调用 see_screen 检查画面并决定排障或停止。",
-            }
 
         await asyncio.sleep(1.5)
         logs_resp = await self.gw.get("/api/v1/logs", {"sinceId": since_log_id})
-        run_logs = logs_resp.get("logs") or [] if logs_resp.get("ok") else []
+        run_logs = logs_resp.get("logs") if logs_resp.get("ok") else None
+        if not run_logs:
+            run_logs = [x for x in recent_logs if int(x.get("id") or 0) > since_log_id]
         fresh_diag = await self.gw.get("/api/v1/ext/asst_diag", {"lines": 800})
         if fresh_diag.get("ok"):
             diag = fresh_diag
@@ -795,7 +1036,13 @@ class MaaLlm(Star):
             stall_reason=stall_reason,
         )
         hint = ""
-        if not ok:
+        if stalled and self._pending_log_id != since_log_id:
+            hint = "观察到进展停滞。此任务并非本轮启动，未停止；请只读核实，不要重开。"
+        elif not run_logs and self._pending_log_id is not None and not stalled:
+            ok = False
+            errors.append("手机已空闲，但没有本次任务的结算记录。")
+            hint = "不能确认结果。请先只读核实，禁止直接重开或追加用药。"
+        elif not ok:
             if int(diag.get("stageSwipeCount") or 0) >= 3 or diag.get("noStageTemplate"):
                 hint = (
                     "MaaCore 未找到该关卡（已自动停掉原地滑屏）。"
@@ -805,14 +1052,20 @@ class MaaLlm(Star):
                 )
             else:
                 hint = "任务出错或被中断，请立即调用 see_screen 检查当前虚拟屏画面并自主排障重试或换方案。"
-        return {
+        outcome = {
             "ok": ok,
             "stalled": stalled,
             "stallReason": stall_reason,
             "finalState": final_state,
-            "elapsedSec": round(time.time() - started, 1),
+            "elapsedSec": round(time.monotonic() - started, 1),
+            "progress": _fight_summary(run_logs, False),
+            "summary": next(
+                (x.get("content", "") for x in reversed(run_logs) if x.get("kind") == "SUMMARY"), ""
+            ),
             "errors": errors,
-            "logs": [f"[{x.get('time', '')}] [{x.get('level', '')}] {x.get('content', '')}" for x in run_logs[-20:]],
+            "logs": [
+                f"[{x.get('time', '')}] [{x.get('level', '')}] {x.get('content', '')}" for x in run_logs[-20:]
+            ],
             "asstDiag": {
                 "taskchain": diag.get("taskchain", ""),
                 "hasTaskChainError": diag.get("hasTaskChainError", False),
@@ -828,13 +1081,20 @@ class MaaLlm(Star):
             },
             "hint": hint,
         }
+        if self._pending_log_id == since_log_id:
+            self._pending_log_id = None
+            self._last_outcome = outcome
+        return outcome
 
     # ------------------------------------------------------------ CLI 语法异步派发器
     async def _exec_meow_cli(self, command: str, wait: bool = False) -> dict[str, Any]:
         tokens, flag_wait = parse_meow_command(command)
         should_wait = bool(wait or flag_wait)
         if not tokens:
-            return {"ok": False, "error": "空命令。可用子命令: doctor/status/caps/run/raw/copilot/data/logs/profile/schedule/resource/game/settings/stop"}
+            return {
+                "ok": False,
+                "error": "空命令。可用子命令: doctor/status/caps/run/raw/copilot/data/logs/profile/schedule/resource/game/settings/stop",
+            }
 
         cmd = tokens[0].lower()
         rest = tokens[1:]
@@ -842,6 +1102,28 @@ class MaaLlm(Star):
 
         if cmd == "doctor":
             return await self.gw.get("/api/v1/doctor")
+        if (
+            cmd == "wait"
+            or (cmd == "status" and "--wait-idle" in rest)
+            or (cmd == "logs" and "--follow" in rest)
+        ):
+            parser = _SilentArgumentParser(add_help=False, allow_abbrev=False)
+            parser.add_argument("--timeout", type=int, default=WAIT_SECONDS)
+            parser.add_argument("--wait-idle", action="store_true")
+            parser.add_argument("--follow", action="store_true")
+            parser.add_argument("--tail", type=int, default=20)
+            try:
+                opts = parser.parse_args(rest)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            if not 1 <= opts.timeout <= MAX_WAIT_SECONDS:
+                return {"ok": False, "error": f"--timeout 单位为秒，范围 1~{MAX_WAIT_SECONDS}"}
+            result = await self._wait_for_completion(
+                self._pending_log_id or 0, timeout_sec=opts.timeout, attached=True
+            )
+            if cmd == "logs" and "logs" in result:
+                result = {**result, "logs": result["logs"][-max(1, opts.tail):]}
+            return result
         if cmd == "status":
             return await self.gw.get("/api/v1/status")
         if cmd == "caps":
@@ -880,10 +1162,6 @@ class MaaLlm(Star):
         if cmd == "stop":
             close_game = "--close-game" in rest
             return await self.gw.post("/api/v1/stop", {"closeGame": close_game})
-
-        if cmd == "wait":
-            since_id = await self._last_log_id()
-            return await self._wait_for_completion(since_id)
 
         if cmd == "logs":
             tail = 40
@@ -1064,9 +1342,8 @@ class MaaLlm(Star):
                 p.add_argument("--nav-activity", default="")
                 p.add_argument("--nav-zone", default="")
                 p.add_argument("--stage-code", default="")
-                p.add_argument("--force", action="store_true", default=True)
+                p.add_argument("--force", action="store_true")
                 ns = p.parse_args(rest[1:])
-                since_id = await self._last_log_id()
                 body: dict[str, Any] = {
                     "raid": ns.raid,
                     "times": max(1, ns.times),
@@ -1090,11 +1367,7 @@ class MaaLlm(Star):
                     body["savedPath"] = ns.source
                 else:
                     body["code"] = ns.source
-                start_res = await self.gw.post("/api/v1/ext/copilot/auto", body)
-                if not start_res.get("ok") or not should_wait:
-                    return start_res
-                wait_res = await self._wait_for_completion(since_id)
-                return {"start": start_res, **wait_res}
+                return await self._start_chain("/api/v1/ext/copilot/auto", body, should_wait)
             return {"ok": False, "error": f"未知 copilot 子命令: {sub}"}
 
         if cmd == "raw":
@@ -1104,7 +1377,7 @@ class MaaLlm(Star):
             p.add_argument("task_type")
             p.add_argument("params_json", nargs="?", default="{}")
             p.add_argument("--client", default=DEFAULT_CLIENT)
-            p.add_argument("--force", action="store_true", default=True)
+            p.add_argument("--force", action="store_true")
             ns = p.parse_args(rest)
             parsed_params = json.loads(ns.params_json) if ns.params_json else {}
             if ns.task_type.lower() == "fight" and (
@@ -1124,27 +1397,18 @@ class MaaLlm(Star):
                     "ok": False,
                     "error": "未开战。raw Fight 使用 stage、times、medicine、stone；使用 stage1 等界面字段请改用 run --tasks-json 的 params。",
                 }
-            since_id = await self._last_log_id()
-            start_res = await self.gw.post(
+            return await self._start_chain(
                 "/api/v1/raw",
                 {"type": ns.task_type, "params": parsed_params, "clientType": ns.client, "force": ns.force},
+                should_wait,
             )
-            if not start_res.get("ok") or not should_wait:
-                return start_res
-            wait_res = await self._wait_for_completion(since_id)
-            return {"start": start_res, **wait_res}
 
         if cmd == "run":
             try:
                 payload = self._parse_run_subcommand(rest)
             except ValueError as exc:
                 return {"ok": False, "error": f"未启动任务：{exc}"}
-            since_id = await self._last_log_id()
-            start_res = await self.gw.post("/api/v1/run", payload)
-            if not start_res.get("ok") or not should_wait:
-                return start_res
-            wait_res = await self._wait_for_completion(since_id)
-            return {"start": start_res, **wait_res}
+            return await self._start_chain("/api/v1/run", payload, should_wait)
 
         return {"ok": False, "error": f"不支持的 meow 子命令: {cmd}"}
 
@@ -1162,7 +1426,7 @@ class MaaLlm(Star):
             p.add_argument("--no-fight", action="store_true")
             p.add_argument("--no-mall", action="store_true")
             p.add_argument("--no-award", action="store_true")
-            p.add_argument("--force", action="store_true", default=True)
+            p.add_argument("--force", action="store_true")
             ns = p.parse_args(rest[1:])
             tasks: list[dict[str, Any]] = []
             if not ns.no_wakeup:
@@ -1195,7 +1459,7 @@ class MaaLlm(Star):
             p.add_argument("--medicine", type=int, default=0)
             p.add_argument("--client", default=DEFAULT_CLIENT)
             p.add_argument("--no-wakeup", action="store_true")
-            p.add_argument("--force", action="store_true", default=True)
+            p.add_argument("--force", action="store_true")
             ns = p.parse_args(rest[1:])
             fp = {"stage1": ns.stage}
             if ns.times is not None:
@@ -1214,7 +1478,7 @@ class MaaLlm(Star):
             p.add_argument("--depot", action="store_true")
             p.add_argument("--client", default=DEFAULT_CLIENT)
             p.add_argument("--no-wakeup", action="store_true")
-            p.add_argument("--force", action="store_true", default=True)
+            p.add_argument("--force", action="store_true")
             ns = p.parse_args(rest[1:])
             ob = ns.operbox or (not ns.operbox and not ns.depot)
             tasks = [] if ns.no_wakeup else [{"type": "WakeUp", "params": {"clientType": ns.client}}]
@@ -1230,7 +1494,7 @@ class MaaLlm(Star):
         p.add_argument("--profile", default=None)
         p.add_argument("--tasks-json", default="")
         p.add_argument("--client", default=DEFAULT_CLIENT)
-        p.add_argument("--force", action="store_true", default=True)
+        p.add_argument("--force", action="store_true")
         ns = p.parse_args(rest)
         body: dict[str, Any] = {"clientType": ns.client, "force": ns.force, "label": "agent-run"}
         if ns.tasks_json:
@@ -1456,6 +1720,8 @@ class MaaLlm(Star):
                 "normalized": bool(normalized),
             }
             res = await self.gw.post("/api/v1/ext/input", body)
+            if res.get("ok"):
+                self._operated = True
             if res.get("ok") and wait_sec and wait_sec > 0:
                 await asyncio.sleep(min(float(wait_sec), 5.0))
             return json.dumps(res, ensure_ascii=False)
@@ -1506,7 +1772,7 @@ class MaaLlm(Star):
                     "copilot search|inspect|auto <code_or_path> [--raid] [--times N] [--support] [--ignore-requirements] [--use-sanity-potion] [--nav-task T] [--nav-activity 活动名] [--nav-zone EX页签名] [--stage-code 关代号] / "
                     "data operbox [--rarity N] [--query 干员名] / data depot [--top N] / "
                     "logs [--tail N] / profile list|switch / schedule list|enable|disable / resource status|check|update|hot-update / overrides get|merge|delete / game launch|close / stop [--close-game]。"
-                    "对耗时执行类命令务必设 wait=true 等待真实结束并拿到成败与 asst.log 诊断！"
+                    "耗时命令设 wait=true。已有任务使用 wait --timeout 3600 继续等待，单位秒，不要重复启动。"
                 ),
                 parameters={
                     "type": "object",
@@ -1517,7 +1783,7 @@ class MaaLlm(Star):
                     "required": ["command"],
                 },
                 handler=_tool_meow,
-                execution_timeout=2100.0,
+                execution_timeout=TOOL_TIMEOUT_SECONDS,
             )
         )
         ts.add_tool(
@@ -1619,47 +1885,82 @@ class MaaLlm(Star):
             self._agent_task.cancel()
         self._agent_task = None
         self._agent_status = ""
+        self._pending_log_id = None
+        self._pending_nodes.clear()
+
+    async def _run_worker(self, event: AstrMessageEvent, goal: str, force: bool) -> str:
+        """Execute the independent agent without issuing any chat messages."""
+        origin = event.unified_msg_origin
+        if force:
+            await self.gw.post("/api/v1/stop", {"closeGame": False})
+            await asyncio.sleep(1.0)
+        provider_id = await self.context.get_current_chat_provider_id(origin)
+        resp = await self.context.tool_loop_agent(
+            event=event,
+            chat_provider_id=provider_id,
+            prompt=(
+                f"用户目标：{goal}\n\n"
+                "请全程在后台静默规划并完整执行，遇错自行截屏查日志排障。"
+                "全部完成后只输出极简中文内部结果要点（供主聊天 LLM 转述用户），不要写流水账。"
+            ),
+            system_prompt=MAA_SUBAGENT_SYSTEM_PROMPT,
+            tools=self._build_subagent_toolset(origin, provider_id),
+            max_steps=28,
+            tool_call_timeout=TOOL_TIMEOUT_SECONDS,
+        )
+        return (getattr(resp, "completion_text", "") or "").strip()
 
     async def _run_autonomous_agent(self, event: AstrMessageEvent, goal: str, force: bool) -> None:
-        origin = event.unified_msg_origin
         self._agent_steps = []
+        self._pending_log_id = None
+        self._pending_nodes.clear()
+        self._last_outcome = None
+        self._operated = False
         self._agent_status = f"初始化自主代理：{goal[:40]}"
-
         try:
-            if force:
-                await self.gw.post("/api/v1/stop", {"closeGame": False})
-                await asyncio.sleep(1.0)
+            try:
+                final_text = await self._run_worker(event, goal, force)
+            except Exception as exc:
+                logger.exception("MAA worker failed")
+                final_text = f"后台模型异常（{type(exc).__name__}），未确认的步骤不能视为已完成。"
 
-            provider_id = await self.context.get_current_chat_provider_id(origin)
-            toolset = self._build_subagent_toolset(origin, provider_id)
-
-            resp = await self.context.tool_loop_agent(
-                event=event,
-                chat_provider_id=provider_id,
-                prompt=(
-                    f"用户目标：{goal}\n\n"
-                    "请全程在后台静默规划并完整执行，遇错自行截屏查日志排障。"
-                    "全部完成后只输出极简中文内部结果要点（供主聊天 LLM 转述用户），不要写流水账。"
-                ),
-                system_prompt=MAA_SUBAGENT_SYSTEM_PROMPT,
-                tools=toolset,
-                max_steps=28,
-                tool_call_timeout=2100,
+            # A provider failure or early return does not cancel a submitted phone job.
+            # Reattach only to our own submission. Never replay a billable action.
+            while self._pending_log_id is not None:
+                self._agent_status = "手机任务已提交，等待实际结算"
+                outcome = await self._wait_for_completion(self._pending_log_id, attached=True)
+                if outcome.get("timedOut") and outcome.get("inProgress"):
+                    continue
+                self._last_outcome = outcome
+                self._pending_log_id = None
+                final_text = "后台模型提前退出，以下为手机实际结果，请勿推断其他步骤已完成。"
+            outcome = self._last_outcome
+            is_err = not final_text or any(
+                k in final_text for k in ("失败", "未能", "阻塞", "理智不足", "未解锁", "出错", "模型异常")
             )
-            final_text = (getattr(resp, "completion_text", "") or "").strip()
-            if not final_text:
-                final_text = "后台 MAA 任务已执行完毕。"
-
-            # 统一交由主会话 LLM 精简总结回复，插件自身绝不直发任何文本或截图到聊天
-            is_err = any(k in final_text for k in ("失败", "未能", "阻塞", "理智不足", "未解锁", "出错"))
+            if outcome:
+                facts = [outcome.get("progress"), outcome.get("summary"), *(outcome.get("errors") or [])]
+                verified = "\n".join(str(x) for x in facts if x)
+                if verified:
+                    final_text = f"手机记录（优先采用）：{verified[:1400]}\n{final_text}"
+                is_err = is_err or not outcome["ok"]
             self._agent_status = "本轮执行已结束，正在汇总结果"
+            screenshot = ""
+            if self._operated and not re.search(
+                r"(?:不要|不必|不用|无需|禁止|不)(?:再)?(?:返图|发图|截图|发截图)", goal
+            ):
+                try:
+                    screenshot = await asyncio.wait_for(self._send_final_screen(event), timeout=30)
+                except asyncio.TimeoutError:
+                    screenshot = "结束截图发送超时，无法确认送达。"
             await self._handoff_to_main_llm(
                 event,
                 task_name=goal,
-                internal_result=final_text,
+                internal_result=final_text or "没有收到后台执行结果，请勿声称已完成。",
                 is_error=is_err,
                 tool_name="maa_agent",
                 task_finished=True,
+                screenshot_result=screenshot,
             )
         except asyncio.CancelledError:
             logger.info("maa autonomous agent cancelled: %s", goal)
@@ -1697,6 +1998,8 @@ class MaaLlm(Star):
         """
         if not self._is_admin(event):
             return self._deny_msg(event)
+        if _is_receipt(event):
+            return "本轮仅汇报结果，不能重复下发 MAA 任务。"
         goal = (goal or "").strip()
         if not goal:
             return "缺少具体目标，请先向用户确认需要 MAA 执行什么任务。"
@@ -1707,6 +2010,9 @@ class MaaLlm(Star):
             )
         if force:
             self._cancel_agent()
+        if getattr(event, "source", None) == "cron":
+            event.set_extra("_maa_dispatch", "accepted")
+        self._dispatch_failures.pop((event.unified_msg_origin, event.get_sender_id()), None)
         self._agent_task = asyncio.create_task(self._run_autonomous_agent(event, goal, force=bool(force)))
         return f"已在后台静默启动 MAA 任务：「{goal}」。完成后会自动唤醒你总结必要结果。"
 
@@ -1715,13 +2021,21 @@ class MaaLlm(Star):
         """快速查看后台 MAA 自主代理当前进度与 MAA-Meow 运行状态（仅供你内部参考，请只提炼必要信息自然回答用户，不要粘贴原始状态文本）。"""
         if not self._is_admin(event):
             return self._deny_msg(event)
-        return _fmt_status(await self.gw.get("/api/v1/status"), self._agent_status, self._agent_steps)
+        if getattr(event, "source", None) == "cron" and event.get_extra("_maa_dispatch") != "accepted":
+            event.set_extra("_maa_dispatch", "checked")
+        text = await self._status_text()
+        issue = self._dispatch_failures.get((event.unified_msg_origin, event.get_sender_id()))
+        return f"{issue}\n{text}" if issue else text
 
     @filter.llm_tool(name="maa_screenshot")
     async def tool_screenshot(self, event: AstrMessageEvent) -> str:
         """立即抓取手机 MAA 后台虚拟屏当前游戏画面（仅发纯图给用户，插件不发任何文字，由你简短说明即可）。"""
         if not self._is_admin(event):
             return self._deny_msg(event)
+        if _is_receipt(event):
+            return "本轮回执已处理返图策略，请勿重复发送。"
+        if self._agent_task and not self._agent_task.done():
+            return "后台任务进行中，结束时才自动返图。请用 maa_status 查询文字进度。"
         img_bytes, err = await self.gw.get_bytes("/api/v1/screenshot")
         if not img_bytes:
             return f"截屏失败（内部原因：{err}），请简短告知用户当前拿不到画面。"
@@ -1738,6 +2052,8 @@ class MaaLlm(Star):
         """
         if not self._is_admin(event):
             return self._deny_msg(event)
+        if _is_receipt(event):
+            return "本轮仅汇报结果，不能停止 MAA 任务。"
         self._cancel_agent()
         res = await self.gw.post("/api/v1/stop", {"closeGame": bool(close_game)})
         if not res.get("ok"):
@@ -1773,11 +2089,7 @@ class MaaLlm(Star):
     @filter.command("maa状态")
     async def cmd_status(self, event: AstrMessageEvent):
         event.stop_event()
-        res = (
-            self._deny_msg(event)
-            if not self._is_admin(event)
-            else _fmt_status(await self.gw.get("/api/v1/status"), self._agent_status, self._agent_steps)
-        )
+        res = await self.tool_status(event)
         await self._handoff_to_main_llm(event, task_name="MAA 状态查询", internal_result=res, tool_name="maa_status")
 
     @filter.command("maa截图")

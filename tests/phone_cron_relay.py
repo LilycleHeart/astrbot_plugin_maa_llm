@@ -1,8 +1,8 @@
 """Run in a fresh AstrBot 4.30 Python process with a temporary DB and no QQ adapter.
 
 Run from AstrBot's source directory with the path to the plugin main.py.
-Use --baseline to reproduce v5.3.1. --live-read permits GET status and a
-background Arknights screenshot only. No scheduler or model is started.
+Use --baseline to reproduce v5.3.1. --live-read permits GET status, logs,
+doctor and a background Arknights screenshot. No scheduler or model is started.
 """
 
 from __future__ import annotations
@@ -114,16 +114,37 @@ async def run(args: argparse.Namespace, temp: Path) -> None:
     original_get = plugin.gw.get
     original_bytes = plugin.gw.get_bytes
 
-    async def status(path):
-        assert path == "/api/v1/status"
+    package = "com.hypergryph.arknights.bilibili"
+
+    async def status(path, params=None):
+        assert path in ("/api/v1/status", "/api/v1/doctor", "/api/v1/logs")
         if args.live_read:
-            data = await original_get(path)
-            assert data["ok"] and data["runMode"] == "BACKGROUND"
-            assert (
-                data["backgroundDisplayPackage"] == "com.hypergryph.arknights.bilibili"
-            )
+            data = await original_get(path, params)
+            assert data["ok"]
+            if path == "/api/v1/status":
+                assert (
+                    data["runMode"] == "BACKGROUND"
+                    and data["backgroundDisplayPackage"] == package
+                )
             return data
-        return {"ok": True, "state": "IDLE"}
+        if path == "/api/v1/doctor":
+            return {
+                "ok": True,
+                "installedClients": {
+                    "Bilibili": {"installed": True, "packageName": package}
+                },
+            }
+        if path == "/api/v1/logs":
+            return {"ok": True, "logs": []}
+        return {
+            "ok": True,
+            "state": "IDLE",
+            "running": False,
+            "backgroundDisplayId": 12,
+            "clientType": "Bilibili",
+            "runMode": "BACKGROUND",
+            "backgroundDisplayPackage": package,
+        }
 
     async def screenshot(path):
         assert path == "/api/v1/screenshot"
@@ -139,9 +160,15 @@ async def run(args: argparse.Namespace, temp: Path) -> None:
         side_effect=AssertionError("no writes")
     )
     ctx.get_current_chat_provider_id = AsyncMock(return_value="fixture")
-    ctx.tool_loop_agent = AsyncMock(
-        return_value=SimpleNamespace(completion_text="只读测试完成")
-    )
+
+    async def simulated_worker(**kwargs):
+        # Simulate a completed operation without any live control request.
+        if not args.baseline:
+            plugin._operated = True
+            assert kwargs["tool_call_timeout"] > mod.MAX_WAIT_SECONDS
+        return SimpleNamespace(completion_text="模拟执行完成")
+
+    ctx.tool_loop_agent = simulated_worker
     receipts = []
 
     async def record_turn(*, umo, input_message, send_to_user, source_event):
@@ -168,7 +195,8 @@ async def run(args: argparse.Namespace, temp: Path) -> None:
         )
         first = await dispatch(job)
         assert first.is_admin() and "MAA 状态" in await plugin.tool_status(first)
-        await plugin.tool_maa_agent(first, "只查状态")
+        assert not deliveries
+        await plugin.tool_maa_agent(first, "模拟已完成的托管任务并返图")
         await plugin._agent_task
         [receipt] = receipts
         child = await new_job(receipt)
@@ -192,7 +220,10 @@ async def run(args: argparse.Namespace, temp: Path) -> None:
         assert (
             "maa_screenshot" in receipt.message_str and "先查重" in receipt.message_str
         )
-        assert "已向用户发出" in await plugin.tool_screenshot(receipt)
+        assert "已向原会话发送" in receipt.message_str
+        assert len(deliveries) == 1
+        assert "勿重复" in await plugin.tool_screenshot(receipt)
+        assert len(deliveries) == 1
         second = await dispatch(child)
         assert second.is_admin() and "MAA 状态" in await plugin.tool_status(second)
         assert second.get_sender_id() == "222"

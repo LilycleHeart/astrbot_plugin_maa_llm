@@ -79,6 +79,7 @@ def _install_astrbot_stubs() -> None:
             return lambda fn: fn
 
         on_agent_begin = command
+        on_agent_done = command
         on_llm_tool_respond = command
 
     class _Event:
