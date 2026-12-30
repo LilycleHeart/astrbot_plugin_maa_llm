@@ -1,4 +1,4 @@
-# MAA × AstrBot v5.4.0
+# MAA × AstrBot v5.5.0
 
 把 `maameow-cli` 直接交给专属后台自主代理（AstrBot 原生 `tool_loop_agent`）。
 你只需要像跟人说话一样对小赤羽说一句完整需求——例如：
@@ -11,6 +11,10 @@
 
 ## 长任务和进度查询
 
+- 在 AstrBot 的「插件 → MAA 自主操控代理 → 插件配置」中，可单独调整 **MAA 后台代理单次任务轮数上限**（`agent_max_steps`）。默认 96 轮，范围 16 至 192，保存后对新任务生效。主会话和其他插件设置不变。上限越高，单个复杂任务可能产生的模型费用越高。
+- 一轮可以包含多个工具调用。手动导航时，`touch` 默认在同一次调用里返回操作后的画面解读，用 `question` 指定核实目标。视觉解读仍会调用模型。若只需要操作，可传 `observe=false`。传 `wait_sec=0` 且未提供问题时，也会保留只执行动作的行为。
+- 同一位置连续点击三次且画面没有明显变化，插件会拦住第四次点击。观察失败时只用 `see_screen` 补看。到达轮数上限后，不会从头重跑，已交给手机的任务仍会等待结算，回执会区分已完成和未核实的事项。
+- 执行期间，`/maa状态` 还会显示已执行的工具轮数和本次上限。轮数指模型请求工具的轮次，与游戏作战次数、等待时间分别计算。
 - 发送 `/maa状态` 可查看最近已结算次数、进行中的行动、累计掉落、开战前或结算时的理智以及日志里的用药记录。查询只读，不会触发战斗、续约或自动截图。需要主动看图时仍可用 `/maa截图`。
 - 实际操作结束后，插件会先核实原管理员、会话、任务状态和游戏虚拟屏，再尝试发送一次结束截图。只读任务、明确要求不返图、无法确认游戏画面或仍在运行的任务均不自动发图。文字仍由主会话模型生成，模型不可用时可能只有图片。
 - 普通材料连刷优先使用 `series=0` 自动选择倍率。内部工具默认等待 4 小时，`wait --timeout 3600`、`status --wait-idle --timeout 3600` 和 `logs --follow --timeout 3600` 都支持按秒指定等待时间，范围是 1 至 21600。单次等待到期不等于卡死，插件保留原进度继续等，不自动重开或重复用药。无进展和导航卡死另行判断。
@@ -26,7 +30,7 @@ QQ 消息（自然语言 或 /maa <目标>）
        ├─ copilot_match(stage, raid)   — 一键搜 PRTS 作业 + 落盘 + 干员箱练度打分排优
        ├─ see_screen(question)         — 抓取后台虚拟屏画面 (1280x720) + 多模态视觉解读与按钮坐标定位
        ├─ nav_template(action, ...)    — 热写 MaaCore 原生导航模板（overrides/tasks.json + 热重载，息屏 100% 原生运行）
-       ├─ touch(action, x, y, ...)     — 走 App 原生 RemoteService（InputControlUtils）息屏后台虚拟屏触控兜底
+       ├─ touch(action, x, y, ...)     — 走 App 原生 RemoteService 操作后台虚拟屏，并在同轮核实画面
        └─ asst_diag(lines)             — 提取底层 asst.log 报错、无模板与原地滑屏循环线索
   → HTTP 127.0.0.1:39001（meow serve-compat，Termux runsvdir 守护）
        ├─ 透明代理全量 /api/v1/*（含 /overrides/tasks、/input、/resource/hot-update）
@@ -63,9 +67,13 @@ QQ 消息（自然语言 或 /maa <目标>）
 
 ```sh
 python3 /path/to/tests/phone_cron_relay.py data/plugins/astrbot_plugin_maa_llm/main.py
+python3 /path/to/tests/phone_step_budget.py data/plugins/astrbot_plugin_maa_llm
 ```
 
-脚本使用临时数据库，实际执行创建人写入、调度分发、一次性任务删除、插件钩子和回执事件构造。计时器保持关闭，模型和 QQ 投递由测试替身接收。手机 MAA 空闲、游戏仍在后台虚拟屏时，加 `--live-read` 可只读查询网关、日志并抓取结束截图，图片不落盘。对照 v5.3.1 旧文件时可加 `--baseline` 复现第二轮拒绝。
+两个脚本都使用临时数据库，计时器保持关闭，模型和 QQ 投递由测试替身接收。
+
+- `phone_cron_relay.py` 验证创建人写入、调度分发、一次性任务删除、插件钩子和回执事件构造。手机 MAA 空闲、游戏仍在后台虚拟屏时，加 `--live-read` 可只读查询网关、日志并抓取结束截图，图片不落盘。对照 v5.3.1 旧文件时可加 `--baseline` 复现第二轮拒绝。
+- `phone_step_budget.py` 让手机安装的 AstrBot 工具循环执行模拟点击和画面核实，验证默认上限、调整后的强制收尾、回执次数。它不会接触游戏、调用在线模型或向群内发信。对照 v5.4.0 旧插件目录时加 `--baseline`。
 
 ## 手机端位置
 

@@ -1,0 +1,9 @@
+{
+  "agent_max_steps": {
+    "type": "int",
+    "description": "MAA 后台代理单次任务轮数上限",
+    "hint": "只影响 MAA 后台代理。默认 96 轮，可设为 16 到 192 轮。较大的上限允许更多模型调用。保存后对新任务生效。",
+    "default": 96,
+    "slider": { "min": 16, "max": 192, "step": 1 }
+  }
+}

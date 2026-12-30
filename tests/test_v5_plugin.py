@@ -58,6 +58,8 @@ def _install_astrbot_stubs() -> None:
     api_star = types.ModuleType("astrbot.api.star")
     core = types.ModuleType("astrbot.core")
     core_agent = types.ModuleType("astrbot.core.agent")
+    core_hooks = types.ModuleType("astrbot.core.agent.hooks")
+    core_hooks.BaseAgentRunHooks = object
     core_agent_tool = types.ModuleType("astrbot.core.agent.tool")
     core_msg = types.ModuleType("astrbot.core.message")
     core_mer = types.ModuleType("astrbot.core.message.message_event_result")
@@ -139,6 +141,7 @@ def _install_astrbot_stubs() -> None:
         ("astrbot.api.star", api_star),
         ("astrbot.core", core),
         ("astrbot.core.agent", core_agent),
+        ("astrbot.core.agent.hooks", core_hooks),
         ("astrbot.core.agent.tool", core_agent_tool),
         ("astrbot.core.message", core_msg),
         ("astrbot.core.message.message_event_result", core_mer),

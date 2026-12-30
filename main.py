@@ -1,4 +1,4 @@
-"""MAA 自主操控插件（v5.4.0 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
+"""MAA 自主操控插件（v5.5.0 — CLI-First 自主 MAA Sub-Agent + 纯主 LLM 精简汇总）
 
 核心架构：
   1. 对主 Agent（小赤羽）暴露极简高层委派工具 `maa_agent(goal)`（加 `maa_status` / `maa_stop` / `maa_screenshot`）。
@@ -19,6 +19,7 @@ import re
 import shlex
 import time
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Any
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
@@ -31,16 +32,40 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image as CompImage
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, register
+from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.message.message_event_result import MessageChain
 
 BRIDGE = os.environ.get("MAA_BRIDGE", "http://127.0.0.1:39001").rstrip("/")
 DEFAULT_CLIENT = os.environ.get("MAA_CLIENT", "Bilibili")
+DEFAULT_AGENT_MAX_STEPS = 96
+MIN_AGENT_STEPS = 16
+MAX_AGENT_STEPS = 192
 WAIT_SECONDS = 4 * 60 * 60
 MAX_WAIT_SECONDS = 6 * 60 * 60
 # AstrBot applies a separate deadline to the entire tool, including gateway calls.
 TOOL_TIMEOUT_SECONDS = MAX_WAIT_SECONDS + 15 * 60
 RECEIPT_HEADER = "[后台 MAA 任务回执（系统内部消息）]"
+
+
+class _WorkerHooks(BaseAgentRunHooks):
+    """Track tool rounds and the native exit reason without parsing model replies."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.tool_rounds = 0
+        self.end_reason: str | None = None
+        self._last_request = None
+
+    async def on_tool_start(self, run_context, tool, tool_args) -> None:
+        # Several tools can belong to one assistant message. Count it once.
+        messages = getattr(run_context, "messages", None)
+        if messages and messages[-1] is not self._last_request:
+            self._last_request = messages[-1]
+            self.tool_rounds += 1
+
+    async def on_agent_done(self, run_context, llm_response) -> None:
+        self.end_reason = getattr(run_context, "run_end_reason", None)
 
 
 def _is_receipt(event: AstrMessageEvent) -> bool:
@@ -62,6 +87,9 @@ MAA_SUBAGENT_SYSTEM_PROMPT = f"""你是专精《明日方舟》与 MAA-Meow CLI 
    - 不确定某个任务有什么参数字段时，自己先调 `meow("caps")` 或 `meow("caps Fight")` 查——上游 MAA-Meow 更新加的任何新任务/新字段你都能动态发现。
    - 需要先判断剿灭代理卡和开放活动时，先跑 `run daily --no-fight`，再核实目标关卡。指定刷图优先使用 `run fight --stage 关卡代码 --times 次数`。空关卡代表当前/上次，绝不能用它代替指定关卡；开打前确认没有误选剿灭。
    - `run --tasks-json` 的任务参数放在 `params` 里，Fight 使用 stage1、hasTimesLimited、maxTimes；`raw Fight` 直接使用核心的 stage、times、medicine、stone。参数错误时先纠正参数，禁止去掉关卡限制重试。
+   - 多目标任务先列出待办，逐项核实并记下已完成项，跳过已完成或确定无法执行的步骤。收到轮数预警时优先收尾和核实，明确列出未完成项，禁止重新执行已确认的操作。
+   - 首次看图用 `see_screen`。之后每次 `touch` 在同一轮返回操作后的画面观察结果，用 `question` 指定要核实的内容和下一步入口。已有可用结果就不再单独看图。若操作已提交但图像不清或仍在加载，只补看图，不重复点击。不要并行下发依赖画面变化的操作。
+   - 「灰石剧场」属于剿灭委托。从首页进入终端，找每周合成玉进度卡或对应剿灭入口，不要遍历活动页签。阶段 8/8 只表示进度，打开领取明细核对，标有 COMPLETE 的档位已经领过。
 2. **抄作业必须优先走“MaaCore 原生导航模板”（息屏黑屏 100% 可用！）**：
    - 永远优先先用 `copilot_match(stage=..., raid=...)` 拉取并结合干员箱打分选出 Top 候选作业（它会返回每份作业的 `code`、`savedPath`、`missingOpers`、`underleveled`、`needSupport`、`difficultyMatch`）。
    - **当目标关卡是活动关 / 复刻关 / EX 关时，先调 `meow("resource hot-update")` 获取最新当期活动名（如 `未许之地`），然后直接用 MaaCore 原生导航模板进关**：
@@ -490,12 +518,15 @@ def _fmt_status(d: dict[str, Any], agent_status: str = "", recent_steps: list[st
     "astrbot_plugin_maa_llm",
     "MAA 自主操控代理",
     "CLI 驱动的自主 MAA 子代理：全程后台静默闭环执行，结束后统一交由主 LLM 精简总结必要信息，插件绝不直发聊天文本",
-    "5.4.0",
+    "5.5.0",
     "agent",
 )
 class MaaLlm(Star):
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, config=None):
         super().__init__(context)
+        self._plugin_config = config if config is not None else {}
+        self._worker_hooks: _WorkerHooks | None = None
+        self._exhausted_steps: int | None = None
         self.gw = MeowGatewayClient()
         self._agent_task: asyncio.Task[Any] | None = None
         self._agent_status: str = ""
@@ -709,7 +740,11 @@ class MaaLlm(Star):
                     status = {**status, "recentLogs": rows}
             except asyncio.TimeoutError:
                 pass
-        return _fmt_status(status, self._agent_status, self._agent_steps)
+        text = _fmt_status(status, self._agent_status, self._agent_steps)
+        hooks = self._worker_hooks
+        if hooks is not None:
+            return f"MAA 后台已用工具轮数 {hooks.tool_rounds}，本次上限 {hooks.limit} 轮。\n{text}"
+        return text
 
     async def _handoff_to_main_llm(
         self,
@@ -751,11 +786,20 @@ class MaaLlm(Star):
                 "请勿再调用 maa_agent 或 maa_stop。可调用 maa_status 核实结果。"
                 f"返图处理：{screenshot_result or '本轮无可核实的游戏操作，无需自动返图。'}"
                 "不要再调用 maa_screenshot 或另发图片。返图失败请如实说明。"
-                "只有原委托明确授权自动接力时，才按 maa-sanity-scheduler 规则核对最新状态、"
-                "用 future_task 先查重再续约，确认创建成功后再报时间。"
-                "本轮身份已通过 MAA 校验，不要仅因唤醒昵称为 System 就改成提醒。"
-                "遇到权限、连接等阻塞，用户已暂停或无法确认下次时间时不要续约。"
             )
+            if self._exhausted_steps is not None:
+                state_label = f"MAA 后台代理达到 {self._exhausted_steps} 轮上限"
+                instructions += (
+                    "本轮已停止操作。请分清已完成和未核实的事项，手机单个任务完成不代表全部目标完成。"
+                    "只汇报结果，不要重放任务或自行创建后续任务。"
+                )
+            else:
+                instructions += (
+                    "只有原委托明确授权自动接力时，才按 maa-sanity-scheduler 规则核对最新状态、"
+                    "用 future_task 先查重再续约，确认创建成功后再报时间。"
+                    "本轮身份已通过 MAA 校验，不要仅因唤醒昵称为 System 就改成提醒。"
+                    "遇到权限、连接等阻塞，用户已暂停或无法确认下次时间时不要续约。"
+                )
         handoff_prompt = (
             f"{RECEIPT_HEADER}\n{instructions}\n"
             f"任务：{task_name}\n"
@@ -1651,49 +1695,82 @@ class MaaLlm(Star):
             }
             return json.dumps(out, ensure_ascii=False)
 
-        async def _tool_see_screen(
-            event: AstrMessageEvent,
-            question: str = "请描述当前游戏画面停在哪个界面、有什么弹窗/报错/锁图标/理智不足提示，以及关键可点击按钮在画面中的像素坐标？",
-        ) -> mcp_types.CallToolResult:
-            self._agent_status = "正在查看虚拟屏画面排障..."
-            self._record_step("see_screen")
-            img_bytes, err = await self.gw.get_bytes("/api/v1/screenshot")
+        # Scope retries to this worker, not to the account or the next task.
+        last_tap = None
+        tap_count = 0
+        last_preview = None
+
+        async def _observe_screen(question: str, *, after_touch: bool) -> mcp_types.CallToolResult:
+            nonlocal last_preview, tap_count
+            self._agent_status = "正在核实操作后的画面" if after_touch else "正在查看虚拟屏画面"
+            prefix = "触控已提交一次，" if after_touch else ""
+            try:
+                img_bytes, err = await asyncio.wait_for(self.gw.get_bytes("/api/v1/screenshot"), timeout=12)
+            except asyncio.TimeoutError:
+                img_bytes, err = None, "超时"
             if not img_bytes:
+                tip = "只补看 see_screen，不要重复点击。" if after_touch else ""
                 return mcp_types.CallToolResult(
-                    content=[mcp_types.TextContent(type="text", text=f"抓取虚拟屏截图失败：{err}")]
+                    content=[mcp_types.TextContent(type="text", text=f"{prefix}虚拟屏截图失败（{err}）。{tip}")]
                 )
             w, h = _jpeg_size(img_bytes)
             b64 = base64.b64encode(img_bytes).decode("ascii")
 
-            # 双保险：同步做一次多模态视觉解读塞进 TextContent，避免中转忽略 tool ImageContent
+            if last_tap is not None:
+                # Ignore minor JPEG noise and animation. A new page at the same
+                # button coordinates permits another tap without inheriting retries.
+                try:
+                    from PIL import Image
+
+                    with Image.open(BytesIO(img_bytes)) as frame:
+                        frame.draft("L", (32, 18))
+                        preview = frame.convert("L").resize((32, 18)).tobytes()
+                    if last_preview and sum(abs(a - b) for a, b in zip(preview, last_preview)) > 4 * len(
+                        preview
+                    ):
+                        tap_count = 1 if after_touch else 0
+                    last_preview = preview
+                except (ImportError, OSError, ValueError):
+                    last_preview = None
+
+            # After a touch, keep compact observations in the worker history.
+            # A direct screen request, or a failed visual read, retains the image.
             vision_desc = ""
             if provider_id:
                 try:
-                    vresp = await self.context.llm_generate(
-                        chat_provider_id=provider_id,
-                        prompt=(
-                            f"你是明日方舟视觉观察员，当前截图分辨率为 {w}x{h} 像素（左上角为 (0,0)，右下角为 ({w},{h})）。"
-                            f"请用简洁中文准确回答：{question}\n"
-                            "如果画面中有需要点击的按钮/活动横幅/关卡入口，请顺便估计其中心像素坐标 (x, y) 供 touch 工具直接点击。"
+                    vresp = await asyncio.wait_for(
+                        self.context.llm_generate(
+                            chat_provider_id=provider_id,
+                            prompt=(
+                                f"你是明日方舟视觉观察员。画面 {w}x{h} 像素，左上角为 (0,0)。"
+                                f"简明回答：{question}\n"
+                                "只列看清的界面、状态、物品数量及相关按钮中心像素坐标 (x,y)。"
+                                "区分已领取和待领取；尚在加载或看不清时明确说明，不要猜测。"
+                            ),
+                            image_urls=[f"data:image/jpeg;base64,{b64}"],
                         ),
-                        image_urls=[f"data:image/jpeg;base64,{b64}"],
+                        timeout=60,
                     )
-                    vision_desc = getattr(vresp, "completion_text", "") or ""
+                    vision_desc = (getattr(vresp, "completion_text", "") or "").strip()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("see_screen auxiliary vision failed: %s", e)
 
-            summary = (
-                f"已截取后台虚拟屏画面（{w}x{h} 像素，{len(img_bytes)} bytes）。"
-                f"你可以直接用 touch 工具按像素坐标 (0~{w}, 0~{h}) 或 normalized=true (0~1000) 点击画面。"
-            )
+            summary = f"{prefix}最新虚拟屏画面（{w}x{h} 像素）。"
             if vision_desc:
-                summary += f"\n画面观察结论：{vision_desc}"
-            return mcp_types.CallToolResult(
-                content=[
-                    mcp_types.TextContent(type="text", text=summary),
-                    mcp_types.ImageContent(type="image", data=b64, mimeType="image/jpeg"),
-                ]
-            )
+                summary += f"\n画面观察结论：{vision_desc[:1400]}"
+            if len(vision_desc) > 1400:
+                summary += "\n解读较长，完整画面见附图。"
+            content = [mcp_types.TextContent(type="text", text=summary)]
+            if not after_touch or not vision_desc or len(vision_desc) > 1400:
+                content.append(mcp_types.ImageContent(type="image", data=b64, mimeType="image/jpeg"))
+            return mcp_types.CallToolResult(content=content)
+
+        async def _tool_see_screen(
+            event: AstrMessageEvent,
+            question: str = "当前界面、异常提示和关键按钮的像素坐标是什么？",
+        ) -> mcp_types.CallToolResult:
+            self._record_step("see_screen")
+            return await _observe_screen(question, after_touch=False)
 
         async def _tool_touch(
             event: AstrMessageEvent,
@@ -1706,7 +1783,21 @@ class MaaLlm(Star):
             key: str = "",
             normalized: bool = False,
             wait_sec: float = 1.5,
-        ) -> str:
+            question: str = "",
+            observe: bool = True,
+        ) -> str | mcp_types.CallToolResult:
+            nonlocal last_tap, tap_count, last_preview
+            action = action.strip().lower()
+            tap = (x, y, normalized) if action == "tap" else None
+            if tap is not None and tap == last_tap and tap_count >= 3:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "blocked": True,
+                        "error": "同位置已连续点击 3 次，未确认画面变化。本次未点击。请只读核实后换路径，仍无进展则停止。",
+                    },
+                    ensure_ascii=False,
+                )
             self._agent_status = f"虚拟屏操作: {action} ({x},{y})"
             self._record_step(f"touch {action}")
             body: dict[str, Any] = {
@@ -1719,12 +1810,29 @@ class MaaLlm(Star):
                 "key": key,
                 "normalized": bool(normalized),
             }
-            res = await self.gw.post("/api/v1/ext/input", body)
-            if res.get("ok"):
-                self._operated = True
-            if res.get("ok") and wait_sec and wait_sec > 0:
+            try:
+                res = await asyncio.wait_for(self.gw.post("/api/v1/ext/input", body), timeout=20)
+            except asyncio.TimeoutError:
+                return json.dumps(
+                    {"ok": False, "error": "触控响应超时，动作可能已执行。先用 see_screen 核实，不要重发。"},
+                    ensure_ascii=False,
+                )
+            if not res.get("ok"):
+                return json.dumps(res, ensure_ascii=False)
+            self._operated = True
+            if tap != last_tap:
+                tap_count, last_preview = 0, None
+            last_tap = tap
+            if tap is not None:
+                tap_count += 1
+            if wait_sec and wait_sec > 0:
                 await asyncio.sleep(min(float(wait_sec), 5.0))
-            return json.dumps(res, ensure_ascii=False)
+            if not observe or (not wait_sec and not question):
+                return json.dumps(res, ensure_ascii=False)
+            return await _observe_screen(
+                question or "核实操作后的页面、弹窗、可领取状态和下一步入口坐标。",
+                after_touch=True,
+            )
 
         async def _tool_nav_template(
             event: AstrMessageEvent,
@@ -1806,7 +1914,7 @@ class MaaLlm(Star):
         ts.add_tool(
             FunctionTool(
                 name="see_screen",
-                description="抓取手机 MAA 后台虚拟屏实时游戏画面并进行视觉观察。出错排障或确认当前卡在哪个界面时立即调用！",
+                description="只读查看虚拟屏原图。用于首次定位、画面仍在加载或确需复核细节时。touch 已返回清晰观察结果时不必重复调用。",
                 parameters={
                     "type": "object",
                     "properties": {
@@ -1841,8 +1949,8 @@ class MaaLlm(Star):
             FunctionTool(
                 name="touch",
                 description=(
-                    "通过 MAA-Meow 原生 RemoteService（InputControlUtils）直接操作后台虚拟屏，息屏黑屏也可用且绝不碰用户主屏。"
-                    "日常进关请优先用 MaaCore 原生导航模板（--nav-activity/--nav-zone 或 nav_template），仅在探明新活动页签文案或关闭意外弹窗时使用 touch 兜底。"
+                    "操作后台虚拟屏一次，默认同轮返回操作后的画面解读。用 question 写清要核实的内容和下一步需要的按钮坐标。"
+                    "结果清晰时不要紧接着调用 see_screen。观察失败只能补看图，不能重发点击。进关优先用原生导航。"
                 ),
                 parameters={
                     "type": "object",
@@ -1856,11 +1964,13 @@ class MaaLlm(Star):
                         "key": {"type": "string", "description": "action=key 时的键名，如 BACK"},
                         "normalized": {"type": "boolean", "description": "是否使用 0~1000 归一化坐标，默认 false（直接用 1280x720 像素）"},
                         "wait_sec": {"type": "number", "description": "操作后等待界面过渡秒数，默认 1.5"},
+                        "question": {"type": "string", "description": "操作后要查看的内容，例如奖励清单、下一页入口坐标。"},
+                        "observe": {"type": "boolean", "description": "默认 true，触控后直接看图。false 或 wait_sec=0 且无 question 时只执行动作。"},
                     },
                     "required": ["action"],
                 },
                 handler=_tool_touch,
-                execution_timeout=30.0,
+                execution_timeout=120.0,
             )
         )
         ts.add_tool(
@@ -1884,6 +1994,7 @@ class MaaLlm(Star):
         if self._agent_task and not self._agent_task.done():
             self._agent_task.cancel()
         self._agent_task = None
+        self._worker_hooks = None
         self._agent_status = ""
         self._pending_log_id = None
         self._pending_nodes.clear()
@@ -1895,23 +2006,44 @@ class MaaLlm(Star):
             await self.gw.post("/api/v1/stop", {"closeGame": False})
             await asyncio.sleep(1.0)
         provider_id = await self.context.get_current_chat_provider_id(origin)
-        resp = await self.context.tool_loop_agent(
-            event=event,
-            chat_provider_id=provider_id,
-            prompt=(
-                f"用户目标：{goal}\n\n"
-                "请全程在后台静默规划并完整执行，遇错自行截屏查日志排障。"
-                "全部完成后只输出极简中文内部结果要点（供主聊天 LLM 转述用户），不要写流水账。"
-            ),
-            system_prompt=MAA_SUBAGENT_SYSTEM_PROMPT,
-            tools=self._build_subagent_toolset(origin, provider_id),
-            max_steps=28,
-            tool_call_timeout=TOOL_TIMEOUT_SECONDS,
-        )
+        try:
+            limit = int(self._plugin_config.get("agent_max_steps", DEFAULT_AGENT_MAX_STEPS))
+        except (TypeError, ValueError, OverflowError):
+            limit = DEFAULT_AGENT_MAX_STEPS
+        limit = max(MIN_AGENT_STEPS, min(MAX_AGENT_STEPS, limit))
+        hooks = _WorkerHooks(limit)
+        self._worker_hooks = hooks
+        try:
+            resp = await self.context.tool_loop_agent(
+                event=event,
+                chat_provider_id=provider_id,
+                prompt=(
+                    f"用户目标：{goal}\n\n"
+                    "请全程在后台静默规划并完整执行，遇错自行截屏查日志排障。"
+                    "全部完成后只输出极简中文内部结果要点（供主聊天 LLM 转述用户），不要写流水账。"
+                ),
+                system_prompt=MAA_SUBAGENT_SYSTEM_PROMPT,
+                tools=self._build_subagent_toolset(origin, provider_id),
+                max_steps=limit,
+                agent_hooks=hooks,
+                tool_call_timeout=TOOL_TIMEOUT_SECONDS,
+            )
+        finally:
+            if self._worker_hooks is hooks:
+                self._worker_hooks = None
+                if hooks.end_reason == "max_steps":
+                    self._exhausted_steps = limit
+            logger.info(
+                "MAA worker ended: reason=%s tool_rounds=%d max_steps=%d",
+                hooks.end_reason,
+                hooks.tool_rounds,
+                limit,
+            )
         return (getattr(resp, "completion_text", "") or "").strip()
 
     async def _run_autonomous_agent(self, event: AstrMessageEvent, goal: str, force: bool) -> None:
         self._agent_steps = []
+        self._exhausted_steps = None
         self._pending_log_id = None
         self._pending_nodes.clear()
         self._last_outcome = None
@@ -1933,7 +2065,8 @@ class MaaLlm(Star):
                     continue
                 self._last_outcome = outcome
                 self._pending_log_id = None
-                final_text = "后台模型提前退出，以下为手机实际结果，请勿推断其他步骤已完成。"
+                if self._exhausted_steps is None:
+                    final_text = "后台模型提前退出，以下为手机实际结果，请勿推断其他步骤已完成。"
             outcome = self._last_outcome
             is_err = not final_text or any(
                 k in final_text for k in ("失败", "未能", "阻塞", "理智不足", "未解锁", "出错", "模型异常")
@@ -1944,6 +2077,9 @@ class MaaLlm(Star):
                 if verified:
                     final_text = f"手机记录（优先采用）：{verified[:1400]}\n{final_text}"
                 is_err = is_err or not outcome["ok"]
+            if self._exhausted_steps is not None:
+                is_err = True
+                final_text = f"达到 MAA 后台代理 {self._exhausted_steps} 轮上限，未核实的事项仍待处理。\n{final_text}"
             self._agent_status = "本轮执行已结束，正在汇总结果"
             screenshot = ""
             if self._operated and not re.search(
