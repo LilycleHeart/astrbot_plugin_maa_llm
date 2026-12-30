@@ -1,13 +1,26 @@
 # MAA × AstrBot v5.5.0
 
-把 `maameow-cli` 直接交给专属后台自主代理（AstrBot 原生 `tool_loop_agent`）。
-你只需要像跟人说话一样对小赤羽说一句完整需求——例如：
+在 QQ 里通过 AstrBot 调用手机上的 [maameow-cli](https://github.com/LilycleHeart/maameow-cli)，让后台代理执行明日方舟任务。你可以直接说出需求。
 
 - 「帮我打 UR-EX-8 普通和突袭，缺干员自己找能借助战的作业」
 - 「先清日常，再扫一下仓库看看缺什么材料顺便刷了」
 - 「看看刚才为什么卡住了，顺便修好打完」
 
 主代理调用 `maa_agent(goal)` 后，后台代理通过 `meow` 执行任务、查看游戏画面和日志。执行期间保持静默，完成后向原会话返图并由主会话模型总结。
+
+## 安装
+
+1. 按 [CLI 仓库的快速上手](https://github.com/LilycleHeart/maameow-cli#快速上手) 安装带 CLI 扩展的 MAA-Meow 和命令行客户端。在手机上执行 `meow doctor`，确认客户端能连接游戏助手。
+2. 在手机上启动 `meow serve-compat --listen-port 39001`。已有兼容桥在运行时跳过这一步。插件默认连接 `http://127.0.0.1:39001`，可通过 AstrBot 进程的 `MAA_BRIDGE` 环境变量更改。游戏客户端默认使用 Bilibili 服，可通过 `MAA_CLIENT` 更改。
+3. 在已获得仓库读取权限的环境中，从 AstrBot 根目录执行以下命令。已有同名插件时先备份，等当前任务结束后再更新。也可以将仓库下载为 ZIP，通过 AstrBot 插件管理页安装。
+
+   ```sh
+   git clone https://github.com/LilycleHeart/astrbot_plugin_maa_llm.git data/plugins/astrbot_plugin_maa_llm
+   ```
+
+4. 在 AstrBot 中启用插件，配置支持工具调用和图像输入的模型。使用管理员账号发送 `/maa自检` 和 `/maa状态` 检查连接。已在 AstrBot 4.30.5 和 aiocqhttp 上验证。
+
+**使用前请核对访问范围。** 普通私聊默认允许操作，建议在 AstrBot 侧限制到可信用户。画面观察会将游戏截图交给当前模型。不要提交手机端的 `cli.json`、密钥、运行日志或个人截图。
 
 ## 长任务和进度查询
 
@@ -63,11 +76,11 @@ QQ 消息（自然语言 或 /maa <目标>）
 
 ## 升级验证
 
-本地在本目录运行 `python -m unittest discover -s tests -v`。手机端在 AstrBot 源码目录，用安装了 AstrBot 依赖的 Python 运行以下命令，其中第一项路径指向本项目的测试脚本。
+本地安装 Pillow 后，在本目录运行 `python -m unittest discover -s tests -v`。手机端在 AstrBot 源码目录，用安装了 AstrBot 依赖的 Python 运行以下命令。
 
 ```sh
-python3 /path/to/tests/phone_cron_relay.py data/plugins/astrbot_plugin_maa_llm/main.py
-python3 /path/to/tests/phone_step_budget.py data/plugins/astrbot_plugin_maa_llm
+python3 data/plugins/astrbot_plugin_maa_llm/tests/phone_cron_relay.py data/plugins/astrbot_plugin_maa_llm/main.py
+python3 data/plugins/astrbot_plugin_maa_llm/tests/phone_step_budget.py data/plugins/astrbot_plugin_maa_llm
 ```
 
 两个脚本都使用临时数据库，计时器保持关闭，模型和 QQ 投递由测试替身接收。

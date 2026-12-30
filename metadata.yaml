@@ -4,6 +4,7 @@ desc: 基于 maameow-cli 的自主 MAA Sub-Agent 插件：后台静默全闭环�
 short_desc: CLI 驱动的自主 MAA 子代理（后台静默 + 主 LLM 精简总结）
 version: v5.5.0
 author: agent
+repo: https://github.com/LilycleHeart/astrbot_plugin_maa_llm
 astrbot_version: ">=4.16,<5"
 support_platforms:
   - aiocqhttp
